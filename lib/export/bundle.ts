@@ -24,6 +24,7 @@ import type { TrimContext } from './trimmer';
 import { renderManifest, renderReport } from './markdown';
 import { apiBodyAssetIds, buildOpenApiSpec } from './openapi';
 import { buildHar } from './har';
+import { buildPlaywrightRepro } from './playwright';
 import { estimateTokens } from './tokens';
 
 export interface ExportFile {
@@ -345,6 +346,11 @@ export async function buildBundle(
     }
   }
 
+  // 2d) The Playwright repro reads the same trimmed, redacted events as the
+  // report, and points at network.har only when the bundle carries one.
+  const har = buildHar(session, trimmed);
+  const repro = buildPlaywrightRepro(session, trimmed, { hasHar: har !== null });
+
   // 3) Text artifacts.
   const report = renderReport({
     session,
@@ -353,6 +359,9 @@ export async function buildBundle(
     level,
     assetPath,
     ...(openapi ? { openapi } : {}),
+    ...(repro
+      ? { repro: { path: 'repro.spec.ts', steps: repro.steps, checks: repro.checks } }
+      : {}),
   });
   const manifest = renderManifest({
     session,
@@ -387,8 +396,8 @@ export async function buildBundle(
     { path: 'transcript.json', text: JSON.stringify(transcript, null, 2) },
   ];
   if (openapiFile) files.push(openapiFile);
-  const har = buildHar(session, trimmed);
   if (har) files.push({ path: 'network.har', text: JSON.stringify(har, null, 2) });
+  if (repro) files.push({ path: 'repro.spec.ts', text: repro.text });
 
   // 4) Every surviving (deduped) asset as raw bytes, written once.
   for (const [path, bytes] of bytesByPath) {

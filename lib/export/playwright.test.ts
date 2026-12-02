@@ -1,0 +1,319 @@
+import { describe, it, expect } from 'vitest';
+import ts from 'typescript';
+
+import { REDACTED } from '@/lib/capture/redaction';
+import { SessionBuilder, buildSampleSession } from '@/lib/fixtures/session-builder';
+import type {
+  EventPayloadMap,
+  EventType,
+  Session,
+  SessionEvent,
+} from '@/lib/session/types';
+import { buildBundle, type ExportFile } from './bundle';
+import { buildPlaywrightRepro, locatorFor, playwrightKey } from './playwright';
+
+let seq = 0;
+function ev<T extends EventType>(
+  type: T,
+  t: number,
+  payload: EventPayloadMap[T],
+  tabId = 1,
+): SessionEvent {
+  return { id: `x_${++seq}`, sessionId: 'sess_fixture', t, tabId, type, importance: 1, payload } as SessionEvent;
+}
+
+function repro(session: Session, events: SessionEvent[], hasHar = false): string {
+  const out = buildPlaywrightRepro(session, events, { hasHar });
+  expect(out).not.toBeNull();
+  return out!.text;
+}
+
+/** Syntax diagnostics of the generated file, as TypeScript reports them. */
+function syntaxErrors(text: string): string[] {
+  const out = ts.transpileModule(text, {
+    reportDiagnostics: true,
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  });
+  return (out.diagnostics ?? []).map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+}
+
+/** Every call expression in the generated file, as source text. */
+function calls(text: string): string[] {
+  const file = ts.createSourceFile('repro.spec.ts', text, ts.ScriptTarget.ES2022, true);
+  const found: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) found.push(node.expression.getText(file));
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
+}
+
+function reproFile(files: ExportFile[]): string | undefined {
+  return files.find((f) => f.path === 'repro.spec.ts')?.text;
+}
+
+describe('buildPlaywrightRepro', () => {
+  it('returns null when there is nothing to replay or check', () => {
+    const { session, events } = new SessionBuilder().marker('start').build();
+    expect(buildPlaywrightRepro(session, events, { hasHar: false })).toBeNull();
+  });
+
+  it('opens the recorded page and replays clicks, fills and keys in order', () => {
+    const { session, events } = new SessionBuilder().click('Apply coupon').input('code', 'SAVE10').build();
+    events.push(
+      ev('key', 9_000, {
+        key: 'Enter',
+        modifiers: [],
+        descriptor: { tag: 'input', name: 'code', selector: 'input[name="code"]' },
+      }),
+    );
+    const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
+
+    expect(out.steps).toBe(4);
+    const body = out.text.slice(out.text.indexOf('test('));
+    const order = [
+      'await page.goto(at("https://app.example.com/dashboard"));',
+      'await page.getByRole("button", { name: "Apply coupon", exact: true }).click();',
+      'await page.locator("input[name=\\"code\\"]").fill("SAVE10");',
+      'await page.locator("input[name=\\"code\\"]").press("Enter");',
+    ].map((line) => body.indexOf(line));
+    expect(order.every((i) => i > 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(syntaxErrors(out.text)).toEqual([]);
+  });
+
+  it('reads a redacted input from an environment variable and never writes the value', () => {
+    const { session, events } = new SessionBuilder()
+      .input('password', REDACTED, { redacted: true, inputType: 'password' })
+      .input('password', REDACTED, { redacted: true, inputType: 'password' })
+      .build();
+    const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
+
+    expect(out.secrets).toEqual(['REPRO_SECRET_PASSWORD']);
+    expect(out.text).toContain('.fill(secret("REPRO_SECRET_PASSWORD"));');
+    expect(out.text).toContain('//   REPRO_SECRET_PASSWORD');
+    expect(out.text).not.toContain(REDACTED);
+  });
+
+  it('checks for the exceptions, console errors and failed requests the recording saw', () => {
+    const { session, events } = new SessionBuilder()
+      .click('Apply coupon')
+      .net('POST', 'https://api.example.com/cart/coupon?dry=1', { status: 500 })
+      .net('POST', 'https://api.example.com/cart/coupon?dry=2', { status: 500 })
+      .net('GET', 'https://api.example.com/cart', { status: 200 })
+      .consoleLog('error', 'Coupon service unavailable')
+      .error('TypeError: Cannot read properties of undefined (reading \'total\')')
+      .build();
+    events.push(
+      ev('net-request', 20_000, {
+        requestId: 'r_failed',
+        method: 'GET',
+        url: 'https://api.example.com/prices',
+        requestHeaders: [],
+        responseHeaders: [],
+        failed: true,
+        failureReason: 'net::ERR_CONNECTION_RESET',
+      }),
+    );
+    const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
+
+    expect(out.checks).toBe(4); // the two identical 500s are one check
+    expect(out.text).toContain(
+      'toContainEqual(expect.objectContaining({ method: "POST", path: "/cart/coupon", status: 500 }))',
+    );
+    expect(out.text).toContain(
+      'toContainEqual(expect.objectContaining({ method: "GET", path: "/prices", failed: true }))',
+    );
+    expect(out.text).toContain(
+      'seen.consoleErrors, { message: "console error: Coupon service unavailable" }',
+    );
+    // Playwright's pageerror message drops the error name that capture keeps.
+    expect(out.text).toContain(
+      'expect.stringContaining("Cannot read properties of undefined (reading \'total\')")',
+    );
+    expect(out.text).not.toContain('path: "/cart", status: 200');
+    expect(syntaxErrors(out.text)).toEqual([]);
+  });
+
+  it('keeps recorded text out of code, even with line separators in it', () => {
+    const hostile = 'done\u2028process.exit(1)\n*/ require("child_process")';
+    const { session, events } = new SessionBuilder({ name: 'x"); process.exit(2); ("' })
+      .click(hostile)
+      .note(hostile)
+      .marker(hostile)
+      .consoleLog('error', hostile)
+      .build();
+    events.push(
+      ev('annotation', 30_000, {
+        shapes: [{ tool: 'text', color: '#f00', strokeWidth: 2, text: hostile }],
+        viewport: { w: 1, h: 1 },
+      }),
+      ev('voice-segment', 31_000, { tStart: 31_000, tEnd: 32_000, transcript: hostile }),
+    );
+    const text = repro(session, events);
+
+    expect(syntaxErrors(text)).toEqual([]);
+    const called = calls(text);
+    expect(called).toContain('page.goto'); // the walk does see the real calls
+    expect(called).not.toContain('process.exit');
+    expect(called).not.toContain('require');
+    for (const line of text.split(/\r\n|[\n\r\u2028\u2029]/)) {
+      if (line.includes('process.exit')) expect(line.trim()).toMatch(/^\/\/|"/);
+    }
+    expect(text).toContain('] Note: done process.exit(1) */ require("child_process")');
+    expect(text).not.toMatch(/[\u2028\u2029]/);
+  });
+
+  it('skips the click the browser echoes onto a label control, and toggle inputs', () => {
+    const { session } = new SessionBuilder().build();
+    const box = { tag: 'input', id: 'agree', selector: '#agree' };
+    const events = [
+      ev('click', 1_500, { descriptor: { tag: 'label', text: 'I agree', selector: 'label' }, modifiers: [] }),
+      ev('click', 1_510, { descriptor: box, modifiers: [] }),
+      ev('input', 1_520, { descriptor: box, value: 'on', redacted: false, inputType: 'checkbox' }),
+      ev('click', 4_000, { descriptor: box, modifiers: [] }),
+    ];
+    const text = repro(session, events);
+
+    expect(text.match(/\.click\(/g)).toHaveLength(2); // the label, then the later direct click
+    expect(text).not.toContain('.fill("on")');
+  });
+
+  it('selects an option instead of filling a select', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('input', 2_000, {
+        descriptor: { tag: 'select', name: 'country', selector: 'form > select' },
+        value: 'DE',
+        redacted: false,
+        inputType: 'select',
+      }),
+    ]);
+    expect(text).toContain('await page.locator("select[name=\\"country\\"]").selectOption("DE");');
+  });
+
+  it('waits for navigations the page caused and goes to ones the user typed', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('nav', 300, { url: 'https://app.example.com/dashboard', transitionType: 'typed' }),
+      ev('click', 2_000, { descriptor: { tag: 'a', text: 'Checkout', selector: 'nav > a' }, modifiers: [] }),
+      ev('nav', 2_500, { url: 'https://app.example.com/checkout?step=1', transitionType: 'link' }),
+      ev('spa-route', 3_000, { url: 'https://app.example.com/checkout/pay', method: 'pushState' }),
+      ev('nav', 5_000, { url: 'https://app.example.com/orders', transitionType: 'typed' }),
+      ev('nav', 6_000, { url: 'https://app.example.com/orders', transitionType: 'reload' }),
+    ]);
+
+    expect(text.match(/page\.goto\(/g)).toHaveLength(2); // the opening load is not repeated
+    expect(text).toContain('await page.getByRole("link", { name: "Checkout", exact: true }).click();');
+    expect(text).toContain('await expect(page).toHaveURL((url) => url.pathname === "/checkout");');
+    expect(text).toContain('await expect(page).toHaveURL((url) => url.pathname === "/checkout/pay");');
+    expect(text).toContain('await page.goto(at("https://app.example.com/orders"));');
+    expect(text).toContain('await page.reload();');
+  });
+
+  it('leaves redacted query parameters out of addresses it opens', () => {
+    const { session } = new SessionBuilder({
+      initialUrl: `https://app.example.com/reset?token=${REDACTED}&lang=en`,
+    }).build();
+    const text = repro(session, [
+      ev('click', 1_000, { descriptor: { tag: 'button', id: 'go', selector: '#go' }, modifiers: [] }),
+    ]);
+    expect(text).toContain('await page.goto(at("https://app.example.com/reset?lang=en"));');
+    expect(text).toContain('// Redacted query parameters were left out of this address.');
+    expect(text).not.toContain(REDACTED);
+  });
+
+  it('replays only the first tab and says where the recording left it', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('click', 1_000, { descriptor: { tag: 'button', id: 'open', selector: '#open' }, modifiers: [] }),
+      ev('click', 2_000, { descriptor: { tag: 'button', id: 'other', selector: '#other' }, modifiers: [] }, 2),
+    ]);
+    expect(text).toContain('#open');
+    expect(text).not.toContain('#other');
+    expect(text).toContain('The recording continued in another tab here');
+  });
+
+  it('routes from network.har only when the bundle has one', () => {
+    const { session, events } = new SessionBuilder().click('Save').build();
+    expect(repro(session, events, true)).toContain("page.routeFromHAR(path.join(path.dirname(test.info().file), 'network.har')");
+    const without = repro(session, events, false);
+    expect(without).not.toContain('routeFromHAR');
+    expect(without).not.toContain("import path from 'node:path';");
+  });
+
+  it('turns a full sample recording into a file TypeScript parses', () => {
+    const { session, events } = buildSampleSession();
+    const out = buildPlaywrightRepro(session, events, { hasHar: true });
+    expect(out).not.toBeNull();
+    expect(syntaxErrors(out!.text)).toEqual([]);
+  });
+});
+
+describe('locatorFor', () => {
+  it('prefers an id or test id, then role and name, then form name, then the path', () => {
+    expect(locatorFor({ tag: 'div', selector: '#cart' })).toBe('page.locator("#cart")');
+    expect(locatorFor({ tag: 'div', selector: '[data-testid="cart"]' })).toBe(
+      'page.locator("[data-testid=\\"cart\\"]")',
+    );
+    expect(locatorFor({ tag: 'button', text: 'Pay', selector: 'form > button' })).toBe(
+      'page.getByRole("button", { name: "Pay", exact: true })',
+    );
+    expect(locatorFor({ tag: 'input', name: 'q', text: 'shoes', selector: 'header > input' })).toBe(
+      'page.locator("input[name=\\"q\\"]")',
+    );
+    expect(locatorFor({ tag: 'div', selector: 'main > div:nth-of-type(2)' })).toBe(
+      'page.locator("main > div:nth-of-type(2)")',
+    );
+  });
+
+  it('falls back to text at the Minimal level and gives up on a bare tag', () => {
+    expect(locatorFor({ tag: 'span', text: 'Total' })).toBe('page.getByText("Total", { exact: true })');
+    expect(locatorFor({ tag: 'span', text: 'x'.repeat(80) })).toBe(`page.getByText("${'x'.repeat(80)}")`);
+    expect(locatorFor({ tag: 'span' })).toBeUndefined();
+  });
+});
+
+describe('playwrightKey', () => {
+  it('maps recorder chords to Playwright key names', () => {
+    expect(playwrightKey('Enter')).toBe('Enter');
+    expect(playwrightKey('Ctrl+K')).toBe('Control+k');
+    expect(playwrightKey('Ctrl+Shift+P')).toBe('Control+Shift+P');
+    expect(playwrightKey('Meta+Enter')).toBe('Meta+Enter');
+    expect(playwrightKey('Ctrl++')).toBe('Control++');
+  });
+});
+
+describe('repro.spec.ts in the export bundle', () => {
+  function recording() {
+    return new SessionBuilder()
+      .click('Apply coupon')
+      .net('POST', 'https://api.example.com/cart/coupon', { status: 500, resBody: '{"error":"x"}' })
+      .build();
+  }
+
+  it('is included and named in report.md', async () => {
+    const files = await buildBundle({ ...recording(), level: 'L0' });
+    const spec = reproFile(files);
+    expect(spec).toContain('test("Fixture session"');
+    expect(spec).toContain('REPRO_HAR=1');
+    const report = files.find((f) => f.path === 'report.md')!.text!;
+    expect(report).toContain('- **Playwright repro:** `repro.spec.ts` (2 step(s), 1 check(s) for the problems seen)');
+  });
+
+  it('still finds elements at the Minimal level, which keeps only tag and text', async () => {
+    const files = await buildBundle({ ...recording(), level: 'L3' });
+    const spec = reproFile(files)!;
+    expect(spec).toContain('page.getByRole("button", { name: "Apply coupon", exact: true }).click();');
+    expect(spec).not.toContain('button.apply-coupon');
+  });
+
+  it('is omitted when there is nothing to replay', async () => {
+    const quiet = new SessionBuilder().marker('nothing happened').build();
+    const files = await buildBundle({ ...quiet, level: 'L0' });
+    expect(reproFile(files)).toBeUndefined();
+    expect(files.find((f) => f.path === 'report.md')!.text).not.toContain('Playwright repro');
+  });
+});
+

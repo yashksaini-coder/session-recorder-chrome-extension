@@ -1,0 +1,530 @@
+/**
+ * Builds `repro.spec.ts`: a Playwright test that replays a recording's clicks,
+ * inputs, keys and navigations in the primary tab, then checks that the
+ * problems the recording saw (uncaught exceptions, console errors, failed
+ * requests) happen again.
+ *
+ * It reads the same trimmed, already-redacted events as `session.json`, so the
+ * script never holds more than the rest of the zip. A redacted input becomes an
+ * environment variable the reader sets; the recorded value is never written.
+ *
+ * Everything that came from the page or the user (text, URLs, notes,
+ * narration) reaches the script only through `JSON.stringify` string literals
+ * or through `//` comments stripped of every JavaScript line terminator, so
+ * recorded content cannot end a comment or a string and become code.
+ */
+
+import { REDACTED } from '@/lib/capture/redaction';
+import { isDictatedSpeech } from '@/lib/session/events';
+import type {
+  ElementDescriptor,
+  Session,
+  SessionEvent,
+} from '@/lib/session/types';
+
+export interface PlaywrightRepro {
+  text: string;
+  /** Replayed actions (goto, click, fill, press, ...), not counting checks. */
+  steps: number;
+  /** Problems the script checks for at the end. */
+  checks: number;
+  /** Environment variables the script reads for redacted inputs. */
+  secrets: string[];
+}
+
+const COMMENT_CAP = 200;
+const MAX_CHECKS = 20;
+/** `visibleText` caps text at 80 chars, so a text that long may be cut. */
+const TEXT_CAP = 80;
+/** A browser-synthesized click on a label's control lands within this gap. */
+const LABEL_ECHO_MS = 50;
+
+/** Transitions that the user started directly rather than through the page. */
+const DIRECT_TRANSITIONS = new Set([
+  'typed',
+  'auto_bookmark',
+  'generated',
+  'keyword',
+  'keyword_generated',
+  'start_page',
+]);
+
+const IMPLICIT_ROLES: Record<string, string> = {
+  button: 'button',
+  a: 'link',
+  summary: 'button',
+  select: 'combobox',
+  textarea: 'textbox',
+};
+
+const TOGGLE_INPUTS = new Set(['checkbox', 'radio']);
+
+// ---------------------------------------------------------------------------
+// Literal and comment safety
+// ---------------------------------------------------------------------------
+
+/**
+ * A TypeScript string literal for any recorded text. U+2028 and U+2029 are
+ * legal inside a JSON string but end a line for older parsers and for editors,
+ * so they are escaped too.
+ */
+const lit = (value: string): string =>
+  JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+
+/** One `//` comment line: no line terminator can survive in it. */
+function comment(text: string): string {
+  const flat = text.replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const capped = flat.length > COMMENT_CAP ? `${flat.slice(0, COMMENT_CAP)}…` : flat;
+  return `// ${capped}`;
+}
+
+function clock(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  return `${mm}:${String(s % 60).padStart(2, '0')}`;
+}
+
+// ---------------------------------------------------------------------------
+// Locators
+// ---------------------------------------------------------------------------
+
+/** True when a selector names one element by id or test id. */
+function isStableSelector(selector: string): boolean {
+  return /^#[^\s>+~,]+$/.test(selector) || /^\[data-testid="[^"]*"\]$/.test(selector);
+}
+
+function roleOf(d: ElementDescriptor, inputType?: string): string | undefined {
+  if (d.role) return d.role;
+  if (d.tag === 'input') {
+    if (!inputType) return undefined;
+    if (TOGGLE_INPUTS.has(inputType)) return inputType;
+    if (['button', 'submit', 'reset'].includes(inputType)) return 'button';
+    return undefined;
+  }
+  return IMPLICIT_ROLES[d.tag];
+}
+
+/**
+ * Playwright locator source for a recorded element, or undefined when the
+ * descriptor carries nothing to find it by (the Minimal level keeps only the
+ * tag and text, and some elements have neither).
+ */
+export function locatorFor(d: ElementDescriptor, inputType?: string): string | undefined {
+  if (d.selector && isStableSelector(d.selector)) return `page.locator(${lit(d.selector)})`;
+
+  const role = roleOf(d, inputType);
+  const name = d.ariaLabel ?? (d.tag === 'input' ? undefined : d.text);
+  if (role && name && name.length < TEXT_CAP) {
+    return `page.getByRole(${lit(role)}, { name: ${lit(name)}, exact: true })`;
+  }
+  if (d.name && ['input', 'textarea', 'select'].includes(d.tag)) {
+    return `page.locator(${lit(`${d.tag}[name="${d.name.replace(/["\\]/g, '\\$&')}"]`)})`;
+  }
+  if (d.selector) return `page.locator(${lit(d.selector)})`;
+  if (d.text) {
+    return d.text.length < TEXT_CAP
+      ? `page.getByText(${lit(d.text)}, { exact: true })`
+      : `page.getByText(${lit(d.text)})`;
+  }
+  return undefined;
+}
+
+function label(d: ElementDescriptor | undefined): string {
+  if (!d) return 'the page';
+  const label = d.ariaLabel ?? d.text ?? d.name ?? d.selector ?? d.id;
+  return label ? `${d.tag} "${label}"` : d.tag;
+}
+
+// ---------------------------------------------------------------------------
+// Keys, URLs, secrets
+// ---------------------------------------------------------------------------
+
+/** `Ctrl+K` (recorder form) → `Control+k` (Playwright form). */
+export function playwrightKey(key: string): string {
+  const parts = key.split('+');
+  // A literal "+" chord arrives as e.g. "Ctrl++".
+  if (key.endsWith('++')) parts.splice(parts.length - 2, 2, '+');
+  const last = parts.pop() ?? key;
+  const mods = parts.map((m) => (m === 'Ctrl' ? 'Control' : m));
+  const shifted = mods.includes('Shift');
+  const keyName = last.length === 1 && !shifted ? last.toLowerCase() : last;
+  return [...mods, keyName].join('+');
+}
+
+function pathOf(url: string): string | undefined {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Drop query parameters whose values capture redacted. */
+function withoutRedactedParams(url: string): { url: string; dropped: boolean } {
+  if (!url.includes(REDACTED) && !url.includes(encodeURIComponent(REDACTED))) {
+    return { url, dropped: false };
+  }
+  try {
+    const parsed = new URL(url);
+    for (const [key, value] of [...parsed.searchParams]) {
+      if (value === REDACTED) parsed.searchParams.delete(key);
+    }
+    return { url: parsed.toString(), dropped: true };
+  } catch {
+    return { url, dropped: true };
+  }
+}
+
+function secretName(d: ElementDescriptor, used: Map<string, string>, key: string): string {
+  const existing = used.get(key);
+  if (existing) return existing;
+  const base = (d.name ?? d.id ?? d.ariaLabel ?? 'input')
+    .replace(/([a-z\d])([A-Z])/g, '$1_$2')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toUpperCase()
+    .slice(0, 40);
+  let name = `REPRO_SECRET_${base || 'INPUT'}`;
+  const taken = new Set(used.values());
+  for (let i = 2; taken.has(name); i += 1) name = `REPRO_SECRET_${base || 'INPUT'}_${i}`;
+  used.set(key, name);
+  return name;
+}
+
+// ---------------------------------------------------------------------------
+// Problems to check
+// ---------------------------------------------------------------------------
+
+interface Check {
+  key: string;
+  line: string;
+}
+
+function firstLine(text: string, cap = 120): string {
+  const line = text.split(/[\r\n\u2028\u2029]/)[0]?.trim() ?? '';
+  return line.length > cap ? line.slice(0, cap) : line;
+}
+
+function checkFor(e: SessionEvent): Check | undefined {
+  if (e.type === 'error' && e.payload.origin === 'exception') {
+    // Capture keeps "TypeError: x is not a function"; Playwright's pageerror
+    // carries only the message after the error name.
+    const msg = firstLine(e.payload.message.replace(/^(?:Uncaught\s+)?(?:\w*(?:Error|Exception):\s*)?/, ''));
+    if (!msg) return undefined;
+    return {
+      key: `exception:${msg}`,
+      line: `await expect.poll(() => seen.pageErrors, { message: ${lit(`uncaught exception: ${msg}`)} }).toContainEqual(expect.stringContaining(${lit(msg)}));`,
+    };
+  }
+  if (e.type === 'console' && e.payload.level === 'error') {
+    const msg = firstLine(e.payload.text);
+    if (!msg) return undefined;
+    return {
+      key: `console:${msg}`,
+      line: `await expect.poll(() => seen.consoleErrors, { message: ${lit(`console error: ${msg}`)} }).toContainEqual(expect.stringContaining(${lit(msg)}));`,
+    };
+  }
+  if (e.type === 'net-request' && !e.payload.websocket) {
+    const p = e.payload;
+    const path = pathOf(p.url);
+    if (!path) return undefined;
+    if (p.failed && !p.status) {
+      return {
+        key: `failed:${p.method} ${path}`,
+        line: `await expect.poll(() => seen.requests, { message: ${lit(`${p.method} ${path} failed`)} }).toContainEqual(expect.objectContaining({ method: ${lit(p.method)}, path: ${lit(path)}, failed: true }));`,
+      };
+    }
+    if (p.status !== undefined && p.status >= 400) {
+      return {
+        key: `status:${p.method} ${path} ${p.status}`,
+        line: `await expect.poll(() => seen.requests, { message: ${lit(`${p.method} ${path} answered ${p.status}`)} }).toContainEqual(expect.objectContaining({ method: ${lit(p.method)}, path: ${lit(path)}, status: ${p.status} }));`,
+      };
+    }
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Builder
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns null when the primary tab has nothing to replay (no interaction or
+ * navigation survived the export level).
+ */
+export function buildPlaywrightRepro(
+  session: Session,
+  events: SessionEvent[],
+  options: { hasHar: boolean },
+): PlaywrightRepro | null {
+  const primary =
+    session.tabs.find((t) => t.role === 'primary')?.tabId ?? session.tabs[0]?.tabId;
+  const inPrimary = (e: SessionEvent) =>
+    primary === undefined || e.tabId === undefined || e.tabId === primary;
+
+  const body: string[] = [];
+  const secrets = new Map<string, string>();
+  const checks = new Map<string, string>();
+  let steps = 0;
+  let otherTabs = false;
+  let lastClick: { t: number; tag: string } | undefined;
+  let expectedPath = pathOf(session.initialUrl);
+
+  const step = (t: number, what: string, code: string) => {
+    body.push('', comment(`[${clock(t)}] ${what}`), code);
+    steps += 1;
+  };
+  const note = (t: number, what: string) => body.push('', comment(`[${clock(t)}] ${what}`));
+
+  const start = withoutRedactedParams(session.initialUrl);
+  body.push(
+    comment(`[00:00] Open ${start.url}`),
+    ...(start.dropped ? [comment('Redacted query parameters were left out of this address.')] : []),
+    `await page.goto(at(${lit(start.url)}));`,
+  );
+  steps += 1;
+
+  for (const e of events) {
+    if (!inPrimary(e)) {
+      if (!otherTabs && ['click', 'input', 'key', 'nav'].includes(e.type)) {
+        otherTabs = true;
+        note(e.t, 'The recording continued in another tab here; this test replays only the first tab.');
+      }
+      continue;
+    }
+    const check = checkFor(e);
+    if (check && !checks.has(check.key)) checks.set(check.key, check.line);
+
+    switch (e.type) {
+      case 'click': {
+        const d = e.payload.descriptor;
+        const echo =
+          lastClick?.tag === 'label' && d.tag === 'input' && e.t - lastClick.t <= LABEL_ECHO_MS;
+        lastClick = { t: e.t, tag: d.tag };
+        if (echo || d.tag === 'option') break;
+        const loc = locatorFor(d);
+        if (!loc) {
+          note(e.t, `Clicked ${label(d)}, but the export kept nothing to find it by.`);
+          break;
+        }
+        const mods = e.payload.modifiers.map((m) =>
+          m.toLowerCase() === 'ctrl' ? 'Control' : m.charAt(0).toUpperCase() + m.slice(1),
+        );
+        const button =
+          e.payload.button === 1 ? 'middle' : e.payload.button === 2 ? 'right' : undefined;
+        const opts = [
+          ...(mods.length ? [`modifiers: ${JSON.stringify(mods)}`] : []),
+          ...(button ? [`button: ${lit(button)}`] : []),
+        ];
+        step(
+          e.t,
+          `Click ${label(d)}`,
+          `await ${loc}.click(${opts.length ? `{ ${opts.join(', ')} }` : ''});`,
+        );
+        break;
+      }
+      case 'input': {
+        const { descriptor: d, inputType } = e.payload;
+        // The click on a checkbox or radio already toggled it.
+        if (inputType && TOGGLE_INPUTS.has(inputType)) break;
+        if (inputType === 'file') {
+          note(e.t, `Chose a file in ${label(d)}; attach it with setInputFiles if the bug needs it.`);
+          break;
+        }
+        const loc = locatorFor(d, inputType);
+        if (!loc) {
+          note(e.t, `Typed into ${label(d)}, but the export kept nothing to find it by.`);
+          break;
+        }
+        let value = lit(e.payload.value);
+        if (e.payload.redacted || e.payload.value === REDACTED) {
+          const key = d.selector ?? d.name ?? d.id ?? `input-${e.id}`;
+          value = `secret(${lit(secretName(d, secrets, key))})`;
+        }
+        const action = inputType === 'select' ? 'selectOption' : 'fill';
+        step(e.t, `Fill ${label(d)}`, `await ${loc}.${action}(${value});`);
+        break;
+      }
+      case 'key': {
+        const key = playwrightKey(e.payload.key);
+        const loc = e.payload.descriptor && e.payload.descriptor.tag !== 'body'
+          ? locatorFor(e.payload.descriptor)
+          : undefined;
+        step(
+          e.t,
+          `Press ${e.payload.key}${e.payload.descriptor ? ` in ${label(e.payload.descriptor)}` : ''}`,
+          loc ? `await ${loc}.press(${lit(key)});` : `await page.keyboard.press(${lit(key)});`,
+        );
+        break;
+      }
+      case 'nav': {
+        const target = withoutRedactedParams(e.payload.url);
+        const path = pathOf(target.url);
+        const transition = e.payload.transitionType ?? '';
+        if (target.url === start.url && e.t <= 1000) break; // the opening load
+        if (transition === 'reload') {
+          step(e.t, 'Reload the page', 'await page.reload();');
+        } else if (DIRECT_TRANSITIONS.has(transition)) {
+          step(e.t, `Go to ${target.url}`, `await page.goto(at(${lit(target.url)}));`);
+        } else if (path) {
+          step(e.t, `Wait for ${path}`, `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
+        }
+        if (path) expectedPath = path;
+        break;
+      }
+      case 'spa-route': {
+        const path = pathOf(e.payload.url);
+        if (path && path !== expectedPath) {
+          step(e.t, `Wait for ${path}`, `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
+          expectedPath = path;
+        }
+        break;
+      }
+      case 'scroll': {
+        if (e.payload.container !== 'window') break;
+        const { x, y } = e.payload.to;
+        step(e.t, `Scroll to ${x}, ${y}`, `await page.evaluate(([x, y]) => window.scrollTo(x, y), [${x}, ${y}]);`);
+        break;
+      }
+      case 'marker':
+        note(e.t, `Marker: ${e.payload.name}`);
+        break;
+      case 'note':
+        note(e.t, `Note: ${e.payload.text}`);
+        break;
+      case 'annotation': {
+        for (const shape of e.payload.shapes) {
+          if (shape.text) {
+            const on = shape.targetDescriptor ? ` on ${label(shape.targetDescriptor)}` : '';
+            note(e.t, `Annotation${on}: ${shape.text}`);
+          }
+        }
+        break;
+      }
+      case 'voice-segment':
+        if (!isDictatedSpeech(e) && e.payload.transcript) {
+          note(e.t, `Narration: ${e.payload.transcript}`);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  // Opening the page alone, with nothing to check, reproduces nothing.
+  if (steps === 1 && checks.size === 0) return null;
+
+  const checkLines = [...checks.values()];
+  const kept = checkLines.slice(0, MAX_CHECKS);
+  const secretNames = [...new Set(secrets.values())];
+  const lines: string[] = [];
+
+  lines.push(
+    comment(`Generated by Session Recorder by Proofline from "${session.name}", recorded ${new Date(session.startedAt).toISOString()}.`),
+    '//',
+    '// It replays the recording\'s steps in the first tab, then checks that the',
+    '// problems the recording saw happen again. While the bug exists the test',
+    '// passes; once it is fixed, the checks at the end fail. Turn them into',
+    '// assertions of the behavior you expect.',
+    '//',
+    '// Run it from a project with @playwright/test installed:',
+    '//   npx playwright test repro.spec.ts',
+    '//',
+    '// REPRO_BASE_URL=http://localhost:3000 replays against another origin.',
+  );
+  if (options.hasHar) {
+    lines.push(
+      '// REPRO_HAR=1 answers recorded requests from network.har. Export at Full for',
+      '// complete bodies; lower levels cut or summarize them.',
+    );
+  }
+  if (secretNames.length) {
+    lines.push('//', '// Redacted inputs are read from these environment variables:');
+    for (const name of secretNames) lines.push(`//   ${name}`);
+  }
+  lines.push(
+    '',
+    ...(options.hasHar ? ["import path from 'node:path';"] : []),
+    "import { expect, test } from '@playwright/test';",
+    '',
+    `const RECORDED_ORIGIN = ${lit(originOf(session.initialUrl))};`,
+    '',
+    '/** The recorded address, moved to REPRO_BASE_URL when it is set. */',
+    'function at(url: string): string {',
+    '  const base = process.env.REPRO_BASE_URL;',
+    '  return base && url.startsWith(RECORDED_ORIGIN) ? base.replace(/\\/$/, \'\') + url.slice(RECORDED_ORIGIN.length) : url;',
+    '}',
+  );
+  if (secretNames.length) {
+    lines.push(
+      '',
+      'function secret(name: string): string {',
+      '  const value = process.env[name];',
+      '  if (value === undefined) throw new Error(`Set ${name}: the recording redacted this input.`);',
+      '  return value;',
+      '}',
+    );
+  }
+  lines.push(
+    '',
+    `test(${lit(session.name || 'Recorded session')}, async ({ page }) => {`,
+  );
+  if (options.hasHar) {
+    lines.push(
+      "  if (process.env.REPRO_HAR === '1') {",
+      "    await page.routeFromHAR(path.join(path.dirname(test.info().file), 'network.har'), { notFound: 'fallback' });",
+      '  }',
+      '',
+    );
+  }
+  lines.push(
+    '  const seen = {',
+    '    pageErrors: [] as string[],',
+    '    consoleErrors: [] as string[],',
+    '    requests: [] as Array<{ method: string; path: string; status?: number; failed?: boolean }>,',
+    '  };',
+    "  page.on('pageerror', (error) => seen.pageErrors.push(error.message));",
+    "  page.on('console', (message) => {",
+    "    if (message.type() === 'error') seen.consoleErrors.push(message.text());",
+    '  });',
+    "  page.on('response', (response) => {",
+    '    const request = response.request();',
+    '    seen.requests.push({ method: request.method(), path: new URL(request.url()).pathname, status: response.status() });',
+    '  });',
+    "  page.on('requestfailed', (request) => {",
+    '    seen.requests.push({ method: request.method(), path: new URL(request.url()).pathname, failed: true });',
+    '  });',
+    '',
+    ...body.map((l) => (l ? `  ${l}` : '')),
+    '',
+  );
+  if (kept.length) {
+    lines.push('  // The recording saw these problems. Each check passes while the bug still happens.');
+    lines.push(...kept.map((l) => `  ${l}`));
+    if (checkLines.length > kept.length) {
+      lines.push(`  // ${checkLines.length - kept.length} more problems are in report.md.`);
+    }
+  } else {
+    lines.push(
+      '  // The recording captured no exception, console error or failed request.',
+      '  // Add an assertion for what should have happened, for example:',
+      "  // await expect(page.getByRole('alert')).toBeHidden();",
+    );
+  }
+  lines.push('});', '');
+
+  return {
+    text: lines.join('\n'),
+    steps,
+    checks: kept.length,
+    secrets: secretNames,
+  };
+}
+
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
