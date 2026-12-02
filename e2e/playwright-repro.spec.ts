@@ -87,7 +87,10 @@ test('exports a Playwright test that replays the recording', async ({
   const dir = path.join(root, 'test-results', 'playwright-repro-run');
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  writeFileSync(path.join(dir, 'repro.spec.ts'), spec);
+  // Also check that the replay really typed the supplied password.
+  const end = spec.lastIndexOf('});');
+  const checked = `${spec.slice(0, end)}  await expect(page.locator('#f-pass')).toHaveValue('not-the-recorded-value');\n${spec.slice(end)}`;
+  writeFileSync(path.join(dir, 'repro.spec.ts'), checked);
   writeFileSync(
     path.join(dir, 'playwright.config.mjs'),
     // outputDir is set because the default would clear this suite's test-results.
@@ -103,16 +106,17 @@ test('exports a Playwright test that replays the recording', async ({
 
   let output = '';
   try {
+    // Node runs Playwright's CLI directly, so this also works where .bin holds .cmd shims.
     output = execFileSync(
-      path.join(root, 'node_modules', '.bin', 'playwright'),
-      ['test', '--config', path.join(dir, 'playwright.config.mjs')],
+      process.execPath,
+      [path.join(root, 'node_modules', '@playwright', 'test', 'cli.js'), 'test', '--config', path.join(dir, 'playwright.config.mjs')],
       { cwd: dir, env, encoding: 'utf8', timeout: 90_000, stdio: 'pipe' },
     );
   } catch (error) {
     // A timeout or a failed spawn leaves no output, so keep the error's own message too.
     const e = error as Error & { stdout?: string; stderr?: string };
     throw new Error(
-      `The exported repro failed: ${e.message}\n${e.stdout ?? ''}\n${e.stderr ?? ''}\n--- repro.spec.ts ---\n${spec}`,
+      `The exported repro failed: ${e.message}\n${e.stdout ?? ''}\n${e.stderr ?? ''}\n--- repro.spec.ts ---\n${checked}`,
       { cause: error },
     );
   }

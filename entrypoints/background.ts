@@ -919,10 +919,13 @@ class Orchestrator {
   ): void => {
     if (details.frameId !== 0) return;
     if (!this.isSessionTab(details.tabId)) return;
+    // Chrome reports Back and Forward inside one document here too, marked by
+    // the forward_back qualifier.
+    const traversed = details.transitionQualifiers?.includes('forward_back');
     this.recordEvent({
       type: 'spa-route',
       tabId: details.tabId,
-      payload: { url: details.url, method: 'pushState' },
+      payload: { url: details.url, method: traversed ? 'popstate' : 'pushState' },
     });
   };
 

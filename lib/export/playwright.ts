@@ -59,6 +59,9 @@ const IMPLICIT_ROLES: Record<string, string> = {
 
 const TOGGLE_INPUTS = new Set(['checkbox', 'radio']);
 
+/** Form controls: their text is their content or options, never their name. */
+const FORM_CONTROLS = new Set(['input', 'select', 'textarea']);
+
 // ---------------------------------------------------------------------------
 // Literal and comment safety
 // ---------------------------------------------------------------------------
@@ -113,7 +116,7 @@ export function locatorFor(d: ElementDescriptor, inputType?: string): string | u
   if (d.selector && isStableSelector(d.selector)) return `page.locator(${lit(d.selector)})`;
 
   const role = roleOf(d, inputType);
-  const name = d.ariaLabel ?? (d.tag === 'input' ? undefined : d.text);
+  const name = d.ariaLabel ?? (FORM_CONTROLS.has(d.tag) ? undefined : d.text);
   if (role && name && name.length < TEXT_CAP) {
     return `page.getByRole(${lit(role)}, { name: ${lit(name)}, exact: true })`;
   }
@@ -233,16 +236,20 @@ function checkFor(e: SessionEvent): Check | undefined {
     const p = e.payload;
     const path = pathOf(p.url);
     if (!path) return undefined;
+    // The origin goes through at(), so REPRO_BASE_URL moves it with the page.
+    const origin = originOf(p.url);
+    const where = `${origin}${path}`;
+    const match = `${origin ? `origin: new URL(at(${lit(`${origin}/`)})).origin, ` : ''}method: ${lit(p.method)}, path: ${lit(path)}`;
     if (p.failed && !p.status) {
       return {
-        key: `failed:${p.method} ${path}`,
-        line: `await expect.poll(() => seen.requests, { message: ${lit(`${p.method} ${path} failed`)} }).toContainEqual(expect.objectContaining({ method: ${lit(p.method)}, path: ${lit(path)}, failed: true }));`,
+        key: `failed:${p.method} ${where}`,
+        line: `await expect.poll(() => seen.requests, { message: ${lit(`${p.method} ${where} failed`)} }).toContainEqual(expect.objectContaining({ ${match}, failed: true }));`,
       };
     }
     if (p.status !== undefined && p.status >= 400) {
       return {
-        key: `status:${p.method} ${path} ${p.status}`,
-        line: `await expect.poll(() => seen.requests, { message: ${lit(`${p.method} ${path} answered ${p.status}`)} }).toContainEqual(expect.objectContaining({ method: ${lit(p.method)}, path: ${lit(path)}, status: ${p.status} }));`,
+        key: `status:${p.method} ${where} ${p.status}`,
+        line: `await expect.poll(() => seen.requests, { message: ${lit(`${p.method} ${where} answered ${p.status}`)} }).toContainEqual(expect.objectContaining({ ${match}, status: ${p.status} }));`,
       };
     }
   }
@@ -274,7 +281,7 @@ export function buildPlaywrightRepro(
   const checks = new Map<string, string>();
   let steps = 0;
   let otherTabs = false;
-  let lastClick: { t: number; tag: string } | undefined;
+  let lastClick: { t: number; tag: string; emitted: boolean } | undefined;
   let expectedPath = pathOf(session.initialUrl);
 
   // A field reports input more than once while it is typed in (debounce,
@@ -288,6 +295,33 @@ export function buildPlaywrightRepro(
   const note = (t: number, what: string) => body.push('', comment(`[${clock(t)}] ${what}`));
 
   const start = withoutRedactedParams(session.initialUrl);
+
+  // The tab's history as recorded, so Back and Forward replay as history moves.
+  // Capture labels some replaceState calls as pushes; a wrong guess only makes
+  // a later Back miss its neighbour and fall back to opening the address.
+  const trail = [session.initialUrl];
+  let pos = 0;
+  const visit = (url: string) => {
+    trail.splice(pos + 1, trail.length, url);
+    pos = trail.length - 1;
+  };
+  const traverse = (t: number, url: string, target: { url: string; dropped: boolean }) => {
+    const path = pathOf(target.url);
+    const back = trail[pos - 1] === url;
+    if (back || trail[pos + 1] === url) {
+      pos += back ? -1 : 1;
+      step(t, `Go ${back ? 'Back' : 'Forward'} to ${target.url}`, back ? 'await page.goBack();' : 'await page.goForward();');
+      if (path) body.push(`await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
+      return;
+    }
+    visit(url);
+    const omitted = target.dropped ? ' (redacted query parameters left out)' : '';
+    step(
+      t,
+      `Back or Forward to ${target.url}, an entry the recording does not hold, so open it${omitted}`,
+      `await page.goto(at(${lit(target.url)}));`,
+    );
+  };
   body.push(
     comment(`[00:00] Open ${start.url}`),
     ...(start.dropped ? [comment('Redacted query parameters were left out of this address.')] : []),
@@ -309,11 +343,15 @@ export function buildPlaywrightRepro(
     switch (e.type) {
       case 'click': {
         const d = e.payload.descriptor;
+        // Skip the echo only when the label's own click was replayed.
         const echo =
-          lastClick?.tag === 'label' && d.tag === 'input' && e.t - lastClick.t <= LABEL_ECHO_MS;
-        lastClick = { t: e.t, tag: d.tag };
+          lastClick?.tag === 'label' &&
+          lastClick.emitted &&
+          d.tag === 'input' &&
+          e.t - lastClick.t <= LABEL_ECHO_MS;
+        const loc = echo || d.tag === 'option' ? undefined : locatorFor(d);
+        lastClick = { t: e.t, tag: d.tag, emitted: loc !== undefined };
         if (echo || d.tag === 'option') break;
-        const loc = locatorFor(d);
         if (!loc) {
           note(e.t, `Clicked ${label(d)}, but the export kept nothing to find it by.`);
           break;
@@ -349,7 +387,13 @@ export function buildPlaywrightRepro(
         }
         let value = lit(e.payload.value);
         if (e.payload.redacted || e.payload.value === REDACTED) {
-          const key = d.selector ?? d.name ?? d.id ?? `input-${e.id}`;
+          const key = d.selector
+            ? `selector:${d.selector}`
+            : d.name
+              ? `name:${d.name}`
+              : d.id
+                ? `id:${d.id}`
+                : `locator:${loc}`;
           value = `secret(${lit(secretName(d, secrets, key))})`;
         }
         const action = inputType === 'select' ? 'selectOption' : 'fill';
@@ -378,27 +422,37 @@ export function buildPlaywrightRepro(
         const target = withoutRedactedParams(e.payload.url);
         const path = pathOf(target.url);
         const transition = e.payload.transitionType ?? '';
+        const qualifiers = e.payload.transitionQualifiers ?? [];
         // Back and Forward keep the original transition type; the qualifier
         // says the browser moved through history with no action on the page.
-        const backOrForward = e.payload.transitionQualifiers?.includes('forward_back') ?? false;
-        if (target.url === start.url && e.t <= 1000) break; // the opening load
-        if (transition === 'reload') {
+        const backOrForward = qualifiers.includes('forward_back');
+        if (!backOrForward && target.url === start.url && e.t <= 1000) break; // the opening load
+        if (backOrForward) {
+          traverse(e.t, e.payload.url, target);
+        } else if (transition === 'reload') {
           step(e.t, 'Reload the page', 'await page.reload();');
-        } else if (DIRECT_TRANSITIONS.has(transition) || backOrForward) {
-          const omitted = target.dropped ? ' (redacted query parameters left out)' : '';
-          step(
-            e.t,
-            `${backOrForward ? 'Back or Forward to' : 'Go to'} ${target.url}${omitted}`,
-            `await page.goto(at(${lit(target.url)}));`,
-          );
-        } else if (path) {
-          step(e.t, `Wait for ${path}`, `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
+        } else {
+          if (qualifiers.includes('client_redirect')) trail[pos] = e.payload.url;
+          else visit(e.payload.url);
+          if (DIRECT_TRANSITIONS.has(transition)) {
+            const omitted = target.dropped ? ' (redacted query parameters left out)' : '';
+            step(e.t, `Go to ${target.url}${omitted}`, `await page.goto(at(${lit(target.url)}));`);
+          } else if (path) {
+            step(e.t, `Wait for ${path}`, `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
+          }
         }
         if (path) expectedPath = path;
         break;
       }
       case 'spa-route': {
         const path = pathOf(e.payload.url);
+        if (e.payload.method === 'popstate') {
+          traverse(e.t, e.payload.url, withoutRedactedParams(e.payload.url));
+          if (path) expectedPath = path;
+          break;
+        }
+        if (e.payload.url !== trail[pos]) visit(e.payload.url);
+        // Only the path is compared: query strings often carry volatile values.
         if (path && path !== expectedPath) {
           step(e.t, `Wait for ${path}`, `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
           expectedPath = path;
@@ -442,7 +496,7 @@ export function buildPlaywrightRepro(
   const checkLines = [...checks.values()];
   const kept = checkLines.slice(0, MAX_CHECKS);
   // A plain fill can replace a redacted one, so list only the names still read.
-  const replay = body.join('\n');
+  const replay = body.filter((line) => !line.startsWith('//')).join('\n');
   const secretNames = [...new Set(secrets.values())].filter((name) =>
     replay.includes(`secret(${lit(name)})`),
   );
@@ -451,10 +505,18 @@ export function buildPlaywrightRepro(
   lines.push(
     comment(`Generated by Session Recorder by Proofline from "${session.name}", recorded ${new Date(session.startedAt).toISOString()}.`),
     '//',
-    '// It replays the recording\'s steps in the first tab, then checks that the',
-    '// problems the recording saw happen again. While the bug exists the test',
-    '// passes; once it is fixed, the checks at the end fail. Turn them into',
-    '// assertions of the behavior you expect.',
+    ...(kept.length
+      ? [
+          '// It replays the recording\'s steps in the first tab, then checks that the',
+          '// problems the recording saw happen again. While the bug exists the test',
+          '// passes; once it is fixed, the checks at the end fail. Turn them into',
+          '// assertions of the behavior you expect.',
+        ]
+      : [
+          '// It replays the recording\'s steps in the first tab. The recording saw no',
+          '// exception, console error or failed request, so add an assertion of the',
+          '// behavior you expect at the end.',
+        ]),
     '//',
     '// Put it in a folder your Playwright config tests (its testDir), then run:',
     '//   npx playwright test repro.spec.ts',
@@ -515,7 +577,7 @@ export function buildPlaywrightRepro(
     '  const seen = {',
     '    pageErrors: [] as string[],',
     '    consoleErrors: [] as string[],',
-    '    requests: [] as Array<{ method: string; path: string; status?: number; failed?: boolean }>,',
+    '    requests: [] as Array<{ origin: string; method: string; path: string; status?: number; failed?: boolean }>,',
     '  };',
     "  page.on('pageerror', (error) => seen.pageErrors.push(error.message));",
     "  page.on('console', (message) => {",
@@ -523,10 +585,12 @@ export function buildPlaywrightRepro(
     '  });',
     "  page.on('response', (response) => {",
     '    const request = response.request();',
-    '    seen.requests.push({ method: request.method(), path: new URL(request.url()).pathname, status: response.status() });',
+    '    const { origin, pathname } = new URL(request.url());',
+    '    seen.requests.push({ origin, method: request.method(), path: pathname, status: response.status() });',
     '  });',
     "  page.on('requestfailed', (request) => {",
-    '    seen.requests.push({ method: request.method(), path: new URL(request.url()).pathname, failed: true });',
+    '    const { origin, pathname } = new URL(request.url());',
+    '    seen.requests.push({ origin, method: request.method(), path: pathname, failed: true });',
     '  });',
     '',
     ...body.map((l) => (l ? `  ${l}` : '')),

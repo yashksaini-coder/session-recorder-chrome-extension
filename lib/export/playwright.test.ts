@@ -120,10 +120,10 @@ describe('buildPlaywrightRepro', () => {
 
     expect(out.checks).toBe(4); // the two identical 500s are one check
     expect(out.text).toContain(
-      'toContainEqual(expect.objectContaining({ method: "POST", path: "/cart/coupon", status: 500 }))',
+      'toContainEqual(expect.objectContaining({ origin: new URL(at("https://api.example.com/")).origin, method: "POST", path: "/cart/coupon", status: 500 }))',
     );
     expect(out.text).toContain(
-      'toContainEqual(expect.objectContaining({ method: "GET", path: "/prices", failed: true }))',
+      'toContainEqual(expect.objectContaining({ origin: new URL(at("https://api.example.com/")).origin, method: "GET", path: "/prices", failed: true }))',
     );
     expect(out.text).toContain(
       'seen.consoleErrors, { message: "console error: Coupon service unavailable" }',
@@ -180,6 +180,16 @@ describe('buildPlaywrightRepro', () => {
     expect(text).not.toContain('.fill("on")');
   });
 
+  it('keeps the control click when the label before it could not be found', () => {
+    const { session } = new SessionBuilder().build();
+    const box = { tag: 'input', id: 'agree', selector: '#agree' };
+    const text = repro(session, [
+      ev('click', 1_500, { descriptor: { tag: 'label' }, modifiers: [] }),
+      ev('click', 1_510, { descriptor: box, modifiers: [] }),
+    ]);
+    expect(text).toContain('await page.locator("#agree").click();');
+  });
+
   it('keeps only the last of back-to-back fills of one field', () => {
     const { session, events } = new SessionBuilder()
       .input('code', 'SAV')
@@ -190,10 +200,37 @@ describe('buildPlaywrightRepro', () => {
     const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
     expect(out.text).not.toContain('.fill("SAV")');
     expect(out.text.match(/\.fill\(/g)).toHaveLength(2);
-    const kept = out.text.indexOf('.fill("SAVE10");');
-    expect(kept).toBeGreaterThan(-1);
-    expect(kept).toBeLessThan(out.text.indexOf('.click('));
+    const fills = [...out.text.matchAll(/^ {2}await (.+)\.fill\((.+)\);$/gm)].map((m) => [m[1], m[2]]);
+    expect(fills).toEqual([
+      ['page.locator("input[name=\\"code\\"]")', '"SAVE10"'],
+      ['page.locator("input[name=\\"code\\"]")', '"SAVE20"'],
+    ]);
+    const click = out.text.indexOf('.click(');
+    expect(out.text.indexOf('.fill("SAVE10");')).toBeLessThan(click);
+    expect(out.text.indexOf('.fill("SAVE20");')).toBeGreaterThan(click);
     expect(out.steps).toBe(4);
+  });
+
+  it('gives one secret to a field that has nothing but its locator to key on', () => {
+    const { session } = new SessionBuilder().build();
+    const field = { tag: 'textarea', ariaLabel: 'PIN' };
+    const text = repro(session, [
+      ev('input', 1_000, { descriptor: field, value: REDACTED, redacted: true }),
+      ev('click', 2_000, { descriptor: { tag: 'button', id: 'next', selector: '#next' }, modifiers: [] }),
+      ev('input', 3_000, { descriptor: field, value: REDACTED, redacted: true }),
+    ]);
+    expect(text.match(/secret\("REPRO_SECRET_PIN"\)/g)).toHaveLength(2);
+    expect(text).not.toContain('REPRO_SECRET_PIN_2');
+  });
+
+  it('does not count a secret name that only a note mentions', () => {
+    const { session, events } = new SessionBuilder()
+      .input('password', REDACTED, { redacted: true, inputType: 'password' })
+      .input('password', 'typed-later', { inputType: 'password' })
+      .note('secret("REPRO_SECRET_PASSWORD")')
+      .click('Sign in')
+      .build();
+    expect(buildPlaywrightRepro(session, events, { hasHar: false })!.secrets).toEqual([]);
   });
 
   it('lists only the secrets that the replay still reads', () => {
@@ -221,6 +258,15 @@ describe('buildPlaywrightRepro', () => {
     expect(text).toContain('await page.locator("select[name=\\"country\\"]").selectOption("DE");');
   });
 
+  it('never names a select by its option text', () => {
+    expect(locatorFor({ tag: 'select', name: 'size', text: 'Small Medium Large', selector: 'form > select' })).toBe(
+      'page.locator("select[name=\\"size\\"]")',
+    );
+    expect(locatorFor({ tag: 'select', ariaLabel: 'Size', text: 'Small Medium Large' })).toBe(
+      'page.getByRole("combobox", { name: "Size", exact: true })',
+    );
+  });
+
   it('waits for navigations the page caused and goes to ones the user typed', () => {
     const { session } = new SessionBuilder().build();
     const text = repro(session, [
@@ -240,20 +286,48 @@ describe('buildPlaywrightRepro', () => {
     expect(text).toContain('await page.reload();');
   });
 
-  it('goes to the address of a Back or Forward, which no page action causes', () => {
+  it('replays Back and Forward as history moves, and opens entries it never saw', () => {
     const { session } = new SessionBuilder().build();
+    const back = { transitionType: 'link', transitionQualifiers: ['forward_back'] };
     const text = repro(session, [
       ev('click', 1_000, { descriptor: { tag: 'a', text: 'Help', selector: 'nav > a' }, modifiers: [] }),
       ev('nav', 1_200, { url: 'https://app.example.com/help', transitionType: 'link' }),
-      ev('nav', 3_000, {
-        url: 'https://app.example.com/start',
-        transitionType: 'link',
-        transitionQualifiers: ['forward_back'],
-      }),
+      ev('spa-route', 2_000, { url: 'https://app.example.com/help/faq', method: 'pushState' }),
+      ev('spa-route', 3_000, { url: 'https://app.example.com/help', method: 'popstate' }),
+      ev('nav', 4_000, { url: 'https://app.example.com/dashboard', ...back }),
+      ev('nav', 5_000, { url: 'https://app.example.com/help', ...back }),
+      ev('nav', 6_000, { url: 'https://app.example.com/start', ...back }),
     ]);
-    expect(text).toContain('await expect(page).toHaveURL((url) => url.pathname === "/help");');
-    expect(text).toContain('Back or Forward to https://app.example.com/start');
+    const steps = [...text.matchAll(/^ {2}\/\/ \[\d\d:\d\d\] (.+)$/gm)].map((m) => m[1]);
+    expect(steps).toEqual([
+      'Open https://app.example.com/dashboard',
+      'Click a "Help"',
+      'Wait for /help',
+      'Wait for /help/faq',
+      'Go Back to https://app.example.com/help',
+      'Go Back to https://app.example.com/dashboard',
+      'Go Forward to https://app.example.com/help',
+      'Back or Forward to https://app.example.com/start, an entry the recording does not hold, so open it',
+    ]);
+    expect(text).toContain('await page.goBack();\n  await expect(page).toHaveURL((url) => url.pathname === "/dashboard");');
+    expect(text).toContain('await page.goForward();');
     expect(text).toContain('await page.goto(at("https://app.example.com/start"));');
+  });
+
+  it('replays a Back to the opening address even in the first second', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('nav', 300, { url: 'https://app.example.com/other', transitionType: 'typed' }),
+      ev('nav', 800, { url: 'https://app.example.com/dashboard', transitionType: 'typed', transitionQualifiers: ['forward_back'] }),
+    ]);
+    expect(text).toContain('Go Back to https://app.example.com/dashboard');
+  });
+
+  it('only promises checks it has', () => {
+    const { session, events } = new SessionBuilder().click('Save').build();
+    const text = repro(session, events);
+    expect(text).not.toContain('While the bug exists the test');
+    expect(text).toContain('The recording saw no');
   });
 
   it('moves only addresses on the recorded origin to REPRO_BASE_URL', () => {
