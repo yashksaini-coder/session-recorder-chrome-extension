@@ -270,9 +270,13 @@ export function buildPlaywrightRepro(
   let lastClick: { t: number; tag: string } | undefined;
   let expectedPath = pathOf(session.initialUrl);
 
+  // A field reports input more than once while it is typed in (debounce,
+  // blur); back-to-back fills of one field collapse into the last one.
+  let lastFill: { loc: string; at: number } | undefined;
   const step = (t: number, what: string, code: string) => {
     body.push('', comment(`[${clock(t)}] ${what}`), code);
     steps += 1;
+    lastFill = undefined;
   };
   const note = (t: number, what: string) => body.push('', comment(`[${clock(t)}] ${what}`));
 
@@ -342,7 +346,13 @@ export function buildPlaywrightRepro(
           value = `secret(${lit(secretName(d, secrets, key))})`;
         }
         const action = inputType === 'select' ? 'selectOption' : 'fill';
-        step(e.t, `Fill ${label(d)}`, `await ${loc}.${action}(${value});`);
+        const code = `await ${loc}.${action}(${value});`;
+        if (lastFill?.loc === loc && lastFill.at === body.length - 1) {
+          body[body.length - 1] = code;
+          break;
+        }
+        step(e.t, `Fill ${label(d)}`, code);
+        lastFill = { loc, at: body.length - 1 };
         break;
       }
       case 'key': {

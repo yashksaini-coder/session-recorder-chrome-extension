@@ -33,12 +33,15 @@ test('exports a Playwright test that replays the recording', async ({
   const sessionId = started.session!.id;
   await page.waitForTimeout(800);
 
-  await page.click('#btn-get');
+  // Only page-local actions: requests to outside hosts are answered by this
+  // suite's fixture while recording but not when the repro runs on its own.
   await page.fill('#f-user', 'ada lovelace');
   await page.fill('#f-pass', 'hunter2');
   await page.waitForTimeout(1000); // let the input debounce flush
   await page.click('#btn-log');
-  await page.waitForTimeout(400);
+  await page.click('#btn-console-error');
+  await page.click('#btn-throw');
+  await page.waitForTimeout(600);
   await dispatch(background, { kind: 'session/stop' });
 
   // 2) Export at Full through the real Download button.
@@ -70,11 +73,15 @@ test('exports a Playwright test that replays the recording', async ({
 
   // 3) The file holds the steps, and the password only as an environment variable.
   expect(spec).toContain('await page.goto(at("http://localhost:5319/"));');
-  expect(spec).toContain('await page.locator("#btn-get").click();');
   expect(spec).toContain('await page.locator("#f-user").fill("ada lovelace");');
   expect(spec).toMatch(/await page\.locator\("#f-pass"\)\.fill\(secret\("REPRO_SECRET_\w+"\)\);/);
   expect(spec).toContain('await page.locator("#btn-log").click();');
+  expect(spec).toContain('await page.locator("#btn-throw").click();');
+  expect(spec.match(/locator\("#f-pass"\)\.fill/g)).toHaveLength(1);
   expect(spec).not.toContain('hunter2');
+  // With deep capture the page's own errors become checks the replay must meet.
+  const hasDeepCapture = spec.includes('seen.pageErrors, {');
+  if (hasDeepCapture) expect(spec).toContain('demo: uncaught exception from the demo page');
 
   // 4) Run it in its own Playwright process against the demo server.
   const dir = path.join(root, 'test-results', 'playwright-repro-run');
@@ -83,7 +90,8 @@ test('exports a Playwright test that replays the recording', async ({
   writeFileSync(path.join(dir, 'repro.spec.ts'), spec);
   writeFileSync(
     path.join(dir, 'playwright.config.mjs'),
-    "export default { testDir: '.', testMatch: 'repro.spec.ts', workers: 1, reporter: 'line', timeout: 30000 };\n",
+    // outputDir is set because the default would clear this suite's test-results.
+    "export default { testDir: '.', testMatch: 'repro.spec.ts', outputDir: './output', workers: 1, reporter: 'line', timeout: 30000 };\n",
   );
 
   const env: NodeJS.ProcessEnv = {};

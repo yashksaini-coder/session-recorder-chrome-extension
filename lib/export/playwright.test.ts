@@ -180,6 +180,19 @@ describe('buildPlaywrightRepro', () => {
     expect(text).not.toContain('.fill("on")');
   });
 
+  it('keeps only the last of back-to-back fills of one field', () => {
+    const { session, events } = new SessionBuilder()
+      .input('code', 'SAV')
+      .input('code', 'SAVE10')
+      .click('Apply')
+      .input('code', 'SAVE20')
+      .build();
+    const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
+    expect(out.text).not.toContain('.fill("SAV")');
+    expect(out.text.match(/\.fill\(/g)).toHaveLength(2);
+    expect(out.steps).toBe(4);
+  });
+
   it('selects an option instead of filling a select', () => {
     const { session } = new SessionBuilder().build();
     const text = repro(session, [
