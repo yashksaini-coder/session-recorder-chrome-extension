@@ -240,6 +240,8 @@ export interface NavPayload {
   url: string;
   title?: string;
   transitionType?: string;
+  /** Chrome's transition qualifiers, e.g. `forward_back` for Back or Forward. */
+  transitionQualifiers?: string[];
 }
 
 export interface SpaRoutePayload {

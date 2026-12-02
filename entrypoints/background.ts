@@ -73,6 +73,7 @@ import { transcribe } from '@/lib/transcription';
 import type { TranscriptionConfig } from '@/lib/transcription/provider';
 import { estimateForLevels } from '@/lib/export/bundle';
 import { nameRecordedSession } from '@/lib/sharing/session-title';
+import { sameDocumentMethod } from '@/lib/session/history';
 
 // ----------------------------------------------------------------------------
 // Constants
@@ -906,7 +907,11 @@ class Orchestrator {
     this.recordEvent({
       type: 'nav',
       tabId: details.tabId,
-      payload: { url: details.url, transitionType: details.transitionType },
+      payload: {
+        url: details.url,
+        transitionType: details.transitionType,
+        transitionQualifiers: details.transitionQualifiers,
+      },
     });
   };
 
@@ -918,7 +923,7 @@ class Orchestrator {
     this.recordEvent({
       type: 'spa-route',
       tabId: details.tabId,
-      payload: { url: details.url, method: 'pushState' },
+      payload: { url: details.url, method: sameDocumentMethod('history', details.transitionQualifiers) },
     });
   };
 
@@ -930,7 +935,7 @@ class Orchestrator {
     this.recordEvent({
       type: 'spa-route',
       tabId: details.tabId,
-      payload: { url: details.url, method: 'replaceState' },
+      payload: { url: details.url, method: sameDocumentMethod('fragment', details.transitionQualifiers) },
     });
   };
 

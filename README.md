@@ -63,6 +63,8 @@ Choose Full, Standard, Compact or Minimal when exporting. The estimate helps you
 
 When the recording captured network traffic, the ZIP also contains `network.har`. Import it in the Chrome DevTools Network panel, open it in Charles or Fiddler, or replay it in a test with Playwright's `routeFromHAR`.
 
+When the first tab of the recording, at the chosen export level, has clicks, typing or navigation to replay, or a problem to check, the ZIP also contains `repro.spec.ts`: a Playwright test that opens the recorded page, repeats those steps in the first tab, and checks that the exceptions, console errors and failed requests the recording saw happen again. Copy it, with `network.har`, into a folder your Playwright config tests (its `testDir`), then run `npx playwright test repro.spec.ts`. Set `REPRO_BASE_URL` to replay against a local server, and `REPRO_HAR=1` to answer the recorded requests from `network.har`; the HAR keeps the recorded addresses, so with both set, requests to the new origin reach the live server. Redacted inputs are read from environment variables that the file lists at the top; the recorded value is never written. While the bug exists the test passes, so once you fix it, turn the checks at the end into assertions of the behavior you expect. When the file has no checks, add that assertion before you fix the bug, since the replayed steps alone pass either way.
+
 [Report format and suggested prompt](docs/report-format.md)
 
 ## Privacy
