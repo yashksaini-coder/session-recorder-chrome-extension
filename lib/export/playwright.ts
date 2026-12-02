@@ -299,12 +299,14 @@ export function buildPlaywrightRepro(
   let expectedPath = pathOf(session.initialUrl);
 
   // A field reports input more than once while it is typed in (debounce,
-  // blur); back-to-back fills of one field collapse into the last one.
-  let lastFill: { loc: string; at: number } | undefined;
+  // blur), and those reports can interleave with another field's. Within a run
+  // of fills with no other step between them, a field's later fill replaces
+  // its earlier one.
+  let fills = new Map<string, number>();
   const step = (t: number, what: string, code: string) => {
     body.push('', comment(`[${clock(t)}] ${what}`), code);
     steps += 1;
-    lastFill = undefined;
+    fills = new Map();
   };
   const note = (t: number, what: string) => body.push('', comment(`[${clock(t)}] ${what}`));
 
@@ -425,12 +427,15 @@ export function buildPlaywrightRepro(
         }
         const action = inputType === 'select' ? 'selectOption' : 'fill';
         const code = `await ${loc}.${action}(${value});`;
-        if (lastFill?.loc === loc && lastFill.at === body.length - 1) {
-          body[body.length - 1] = code;
+        const earlier = fills.get(loc);
+        if (earlier !== undefined) {
+          body[earlier] = code;
           break;
         }
+        const run = fills;
         step(e.t, `${action === 'selectOption' ? 'Select an option in' : 'Fill'} ${label(d)}`, code);
-        lastFill = { loc, at: body.length - 1 };
+        fills = run;
+        fills.set(loc, body.length - 1);
         break;
       }
       case 'key': {

@@ -77,7 +77,8 @@ test('exports a Playwright test that replays the recording', async ({
   expect(spec).toMatch(/await page\.locator\("#f-pass"\)\.fill\(secret\("REPRO_SECRET_\w+"\)\);/);
   expect(spec).toContain('await page.locator("#btn-log").click();');
   expect(spec).toContain('await page.locator("#btn-throw").click();');
-  expect(spec.match(/locator\("#f-pass"\)\.fill/g)).toHaveLength(1);
+  // The message carries the file, so a failure here shows what was generated.
+  expect(spec.match(/locator\("#f-pass"\)\.fill/g), spec).toHaveLength(1);
   expect(spec).not.toContain('hunter2');
   // With deep capture the page's own errors become checks the replay must meet.
   const hasDeepCapture = spec.includes('seen.pageErrors, {');

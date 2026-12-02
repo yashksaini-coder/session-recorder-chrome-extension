@@ -211,6 +211,20 @@ describe('buildPlaywrightRepro', () => {
     expect(out.steps).toBe(4);
   });
 
+  it('collapses a field\'s fills even when another field\'s report lands between them', () => {
+    const { session, events } = new SessionBuilder()
+      .input('user', 'ada')
+      .input('pass', 'hun')
+      .input('user', 'ada lovelace')
+      .input('pass', 'hunter2')
+      .click('Log in')
+      .build();
+    const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
+    const fills = [...out.text.matchAll(/^ {2}await (.+)\.fill\((.+)\);$/gm)].map((m) => m[2]);
+    expect(fills).toEqual(['"ada lovelace"', '"hunter2"']);
+    expect(out.steps).toBe(4);
+  });
+
   it('gives one secret to a field that has nothing but its locator to key on', () => {
     const { session } = new SessionBuilder().build();
     const field = { tag: 'textarea', ariaLabel: 'PIN' };
