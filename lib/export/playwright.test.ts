@@ -94,6 +94,40 @@ describe('buildPlaywrightRepro', () => {
     expect(out.text).toContain('.fill(secret("REPRO_SECRET_PASSWORD"));');
     expect(out.text).toContain('//   REPRO_SECRET_PASSWORD');
     expect(out.text).not.toContain(REDACTED);
+    // The secret is typed only after the page is checked to be on the recorded origin.
+    expect(out.text).toContain(
+      'await expect(page).toHaveURL((url) => url.origin === new URL(at("https://app.example.com/")).origin);\n  await page.locator("input[name=\\"password\\"]").fill(secret("REPRO_SECRET_PASSWORD"));',
+    );
+    expect(syntaxErrors(out.text)).toEqual([]);
+  });
+
+  it('checks the origin of the page the recording typed the secret on', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('nav', 1_000, { url: 'https://login.example.net/signin', transitionType: 'link' }),
+      ev('input', 2_000, {
+        descriptor: { tag: 'input', id: 'pw', selector: '#pw' },
+        value: REDACTED,
+        redacted: true,
+        inputType: 'password',
+      }),
+    ]);
+    expect(text).toContain('url.origin === new URL(at("https://login.example.net/")).origin');
+  });
+
+  it('checks an uncaught exception that has no message', () => {
+    const { session, events } = new SessionBuilder().error('Uncaught Error').build();
+    const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
+    expect(out.text).toContain(".toContain('');");
+    expect(out.checks).toBe(1);
+  });
+
+  it('selects an option in a select even without its input type', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('input', 2_000, { descriptor: { tag: 'select', id: 'size', selector: '#size' }, value: 'M', redacted: false }),
+    ]);
+    expect(text).toContain('await page.locator("#size").selectOption("M");');
   });
 
   it('checks for the exceptions, console errors and failed requests the recording saw', () => {
@@ -220,8 +254,11 @@ describe('buildPlaywrightRepro', () => {
       .click('Log in')
       .build();
     const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
-    const fills = [...out.text.matchAll(/^ {2}await (.+)\.fill\((.+)\);$/gm)].map((m) => m[2]);
-    expect(fills).toEqual(['"ada lovelace"', '"hunter2"']);
+    const fills = [...out.text.matchAll(/^ {2}await (.+)\.fill\((.+)\);$/gm)].map((m) => [m[1], m[2]]);
+    expect(fills).toEqual([
+      ['page.locator("input[name=\\"user\\"]")', '"ada lovelace"'],
+      ['page.locator("input[name=\\"pass\\"]")', '"hunter2"'],
+    ]);
     expect(out.steps).toBe(4);
   });
 
@@ -488,7 +525,8 @@ describe('buildPlaywrightRepro', () => {
   it('routes from network.har only when the bundle has one', () => {
     const { session, events } = new SessionBuilder().click('Save').build();
     const withHar = repro(session, events, true);
-    expect(withHar).toContain("page.routeFromHAR(path.join(path.dirname(test.info().file), 'network.har')");
+    // Routing is opt-in: the call sits inside the REPRO_HAR check.
+    expect(withHar).toContain("if (process.env.REPRO_HAR === '1') {\n    await page.routeFromHAR(path.join(path.dirname(test.info().file), 'network.har')");
     // Service workers would answer requests before the HAR could.
     expect(withHar).toContain("test.use({ serviceWorkers: process.env.REPRO_HAR === '1' ? 'block' : 'allow' });");
     const without = repro(session, events, false);

@@ -229,8 +229,14 @@ function checkFor(e: SessionEvent): Check | undefined {
   if (e.type === 'error' && e.payload.origin === 'exception') {
     // Capture keeps "TypeError: x is not a function"; Playwright's pageerror
     // carries only the message after the error name.
-    const msg = firstLine(e.payload.message.replace(/^(?:Uncaught\s+)?(?:\w*(?:Error|Exception):\s*)?/, ''));
-    if (!msg) return undefined;
+    const msg = firstLine(e.payload.message.replace(/^(?:Uncaught\s+)?(?:\w*(?:Error|Exception)(?::\s*|\s*$))?/, ''));
+    if (!msg) {
+      // An error thrown with no message reaches pageerror with an empty one.
+      return {
+        key: 'exception:',
+        line: "await expect.poll(() => seen.pageErrors, { message: 'uncaught exception with no message' }).toContain('');",
+      };
+    }
     return {
       key: `exception:${msg}`,
       line: `await expect.poll(() => seen.pageErrors, { message: ${lit(`uncaught exception: ${msg}`)} }).toContainEqual(expect.stringContaining(${lit(msg)}));`,
@@ -415,6 +421,7 @@ export function buildPlaywrightRepro(
           break;
         }
         let value = lit(e.payload.value);
+        let guard = '';
         if (e.payload.redacted || e.payload.value === REDACTED) {
           const key = d.selector
             ? `selector:${d.selector}`
@@ -424,9 +431,15 @@ export function buildPlaywrightRepro(
                 ? `id:${d.id}`
                 : `locator:${loc}`;
           value = `secret(${lit(secretName(d, secrets, key))})`;
+          // A supplied secret goes only to the origin the recording typed it on,
+          // even if the replay was redirected somewhere else.
+          const origin = originOf(trail[pos] ?? session.initialUrl);
+          if (origin) {
+            guard = `await expect(page).toHaveURL((url) => url.origin === new URL(at(${lit(`${origin}/`)})).origin);\n  `;
+          }
         }
-        const action = inputType === 'select' ? 'selectOption' : 'fill';
-        const code = `await ${loc}.${action}(${value});`;
+        const action = inputType === 'select' || d.tag === 'select' ? 'selectOption' : 'fill';
+        const code = `${guard}await ${loc}.${action}(${value});`;
         const earlier = fills.get(loc);
         if (earlier !== undefined) {
           body[earlier] = code;
