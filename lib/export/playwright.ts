@@ -129,9 +129,9 @@ export function locatorFor(d: ElementDescriptor, inputType?: string): string | u
   if (d.name && ['input', 'textarea', 'select'].includes(d.tag)) {
     return `page.locator(${lit(`${d.tag}[name="${d.name.replace(/["\\]/g, '\\$&')}"]`)})`;
   }
-  // A select is a combobox, or a listbox when it takes several choices or
-  // shows rows; its label finds it either way.
-  if (d.tag === 'select' && d.ariaLabel && d.ariaLabel.length < TEXT_CAP) {
+  // A form control whose role is unknown (a select is a combobox or a listbox;
+  // a text input's role depends on its type) is still found by its label.
+  if (FORM_CONTROLS.has(d.tag) && d.ariaLabel && d.ariaLabel.length < TEXT_CAP) {
     return `page.getByLabel(${lit(d.ariaLabel)}, { exact: true })`;
   }
   if (d.selector) return `page.locator(${lit(d.selector)})`;
@@ -164,6 +164,14 @@ export function playwrightKey(key: string): string {
   const shifted = mods.includes('Shift');
   const keyName = last.length === 1 && !shifted ? last.toLowerCase() : last;
   return [...mods, keyName].join('+');
+}
+
+function hashOf(url: string): string {
+  try {
+    return new URL(url).hash;
+  } catch {
+    return '';
+  }
 }
 
 function pathOf(url: string): string | undefined {
@@ -337,7 +345,15 @@ export function buildPlaywrightRepro(
     if (back !== forward) pos += back ? -1 : 1;
     else visit(url);
     if (byPage) {
-      if (path) step(t, `Wait for ${path} (the page went Back or Forward itself)`, waitFor(path));
+      // Waiting for the fragment too makes a wrong guess fail here, not later.
+      const hash = hashOf(target.url);
+      if (path) {
+        step(
+          t,
+          `Wait for ${path}${hash} (the page went Back or Forward itself)`,
+          `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)} && url.hash === ${lit(hash)});`,
+        );
+      }
       return;
     }
     if (back !== forward) {

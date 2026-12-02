@@ -311,6 +311,23 @@ describe('buildPlaywrightRepro', () => {
     expect(text).not.toContain('] Fill ');
   });
 
+  it('finds a labelled text input by its label', () => {
+    expect(locatorFor({ tag: 'input', ariaLabel: 'Coupon code', selector: 'form > input:nth-child(2)' })).toBe(
+      'page.getByLabel("Coupon code", { exact: true })',
+    );
+  });
+
+  it('waits for the fragment after a Back the page did itself', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('spa-route', 1_000, { url: 'https://app.example.com/dashboard#a', method: 'replaceState' }),
+      ev('spa-route', 2_000, { url: 'https://app.example.com/dashboard#b', method: 'replaceState' }),
+      ev('click', 3_000, { descriptor: { tag: 'button', text: 'Back', selector: '#back' }, modifiers: [] }),
+      ev('spa-route', 3_200, { url: 'https://app.example.com/dashboard#a', method: 'popstate' }),
+    ]);
+    expect(text).toContain('url.pathname === "/dashboard" && url.hash === "#a"');
+  });
+
   it('never looks a form control up by its text', () => {
     expect(locatorFor({ tag: 'select', text: 'Small Medium Large' })).toBeUndefined();
     expect(locatorFor({ tag: 'textarea', text: 'hello' })).toBeUndefined();
@@ -406,6 +423,7 @@ describe('buildPlaywrightRepro', () => {
     ]);
     expect(text.match(/page\.goBack\(\)/g)).toHaveLength(1);
     expect(text).toContain('Wait for /a (the page went Back or Forward itself)');
+    expect(text).toContain('url.pathname === "/a" && url.hash === ""');
     expect(text).toContain('Go Back to https://app.example.com/dashboard');
   });
 
