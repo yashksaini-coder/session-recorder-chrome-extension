@@ -906,7 +906,11 @@ class Orchestrator {
     this.recordEvent({
       type: 'nav',
       tabId: details.tabId,
-      payload: { url: details.url, transitionType: details.transitionType },
+      payload: {
+        url: details.url,
+        transitionType: details.transitionType,
+        transitionQualifiers: details.transitionQualifiers,
+      },
     });
   };
 

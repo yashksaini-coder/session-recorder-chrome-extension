@@ -138,7 +138,7 @@ describe('buildPlaywrightRepro', () => {
 
   it('keeps recorded text out of code, even with line separators in it', () => {
     const hostile = 'done\u2028process.exit(1)\n*/ require("child_process")';
-    const { session, events } = new SessionBuilder({ name: 'x"); process.exit(2); ("' })
+    const { session, events } = new SessionBuilder({ name: 'x"); process.exit(2);\u2029("' })
       .click(hostile)
       .note(hostile)
       .marker(hostile)
@@ -190,7 +190,22 @@ describe('buildPlaywrightRepro', () => {
     const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
     expect(out.text).not.toContain('.fill("SAV")');
     expect(out.text.match(/\.fill\(/g)).toHaveLength(2);
+    const kept = out.text.indexOf('.fill("SAVE10");');
+    expect(kept).toBeGreaterThan(-1);
+    expect(kept).toBeLessThan(out.text.indexOf('.click('));
     expect(out.steps).toBe(4);
+  });
+
+  it('lists only the secrets that the replay still reads', () => {
+    const { session, events } = new SessionBuilder()
+      .input('password', REDACTED, { redacted: true, inputType: 'password' })
+      .input('password', 'typed-later', { inputType: 'password' })
+      .click('Sign in')
+      .build();
+    const out = buildPlaywrightRepro(session, events, { hasHar: false })!;
+    expect(out.text).toContain('.fill("typed-later");');
+    expect(out.secrets).toEqual([]);
+    expect(out.text).not.toContain('REPRO_SECRET_');
   });
 
   it('selects an option instead of filling a select', () => {
@@ -225,6 +240,40 @@ describe('buildPlaywrightRepro', () => {
     expect(text).toContain('await page.reload();');
   });
 
+  it('goes to the address of a Back or Forward, which no page action causes', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('click', 1_000, { descriptor: { tag: 'a', text: 'Help', selector: 'nav > a' }, modifiers: [] }),
+      ev('nav', 1_200, { url: 'https://app.example.com/help', transitionType: 'link' }),
+      ev('nav', 3_000, {
+        url: 'https://app.example.com/start',
+        transitionType: 'link',
+        transitionQualifiers: ['forward_back'],
+      }),
+    ]);
+    expect(text).toContain('await expect(page).toHaveURL((url) => url.pathname === "/help");');
+    expect(text).toContain('Back or Forward to https://app.example.com/start');
+    expect(text).toContain('await page.goto(at("https://app.example.com/start"));');
+  });
+
+  it('moves only addresses on the recorded origin to REPRO_BASE_URL', () => {
+    const { session, events } = new SessionBuilder({ initialUrl: 'http://localhost:5319/app' })
+      .click('Save')
+      .build();
+    const text = repro(session, events);
+    const start = text.indexOf('const RECORDED_ORIGIN');
+    const end = text.indexOf('\n}\n', start) + 3;
+    const js = ts.transpile(text.slice(start, end), { target: ts.ScriptTarget.ES2022 });
+    const at = (base: string | undefined) =>
+      new Function('process', `${js}\nreturn at;`)({ env: { REPRO_BASE_URL: base } }) as (u: string) => string;
+
+    const moved = at('http://127.0.0.1:9000/');
+    expect(moved('http://localhost:5319/app?x=1#top')).toBe('http://127.0.0.1:9000/app?x=1#top');
+    expect(moved('http://localhost:53190/app')).toBe('http://localhost:53190/app');
+    expect(moved('https://api.example.com/v1')).toBe('https://api.example.com/v1');
+    expect(at(undefined)('http://localhost:5319/app')).toBe('http://localhost:5319/app');
+  });
+
   it('leaves redacted query parameters out of addresses it opens', () => {
     const { session } = new SessionBuilder({
       initialUrl: `https://app.example.com/reset?token=${REDACTED}&lang=en`,
@@ -235,6 +284,18 @@ describe('buildPlaywrightRepro', () => {
     expect(text).toContain('await page.goto(at("https://app.example.com/reset?lang=en"));');
     expect(text).toContain('// Redacted query parameters were left out of this address.');
     expect(text).not.toContain(REDACTED);
+  });
+
+  it('says a later address lost parameters only when one was removed', () => {
+    const { session } = new SessionBuilder({
+      initialUrl: `https://app.example.com/files/${encodeURIComponent(REDACTED)}`,
+    }).build();
+    const text = repro(session, [
+      ev('nav', 2_000, { url: `https://app.example.com/reset?token=${REDACTED}`, transitionType: 'typed' }),
+    ]);
+    expect(text).not.toContain('Redacted query parameters were left out of this address.');
+    expect(text).toContain('Go to https://app.example.com/reset (redacted query parameters left out)');
+    expect(text).toContain('await page.goto(at("https://app.example.com/reset"));');
   });
 
   it('replays only the first tab and says where the recording left it', () => {
@@ -320,6 +381,16 @@ describe('repro.spec.ts in the export bundle', () => {
     const spec = reproFile(files)!;
     expect(spec).toContain('page.getByRole("button", { name: "Apply coupon", exact: true }).click();');
     expect(spec).not.toContain('button.apply-coupon');
+  });
+
+  it('does not route from network.har when the bundle has none', async () => {
+    const clicks = new SessionBuilder().click('Save').build();
+    const files = await buildBundle({ ...clicks, level: 'L0' });
+    const spec = reproFile(files);
+    expect(spec).toBeDefined();
+    expect(files.some((f) => f.path === 'network.har')).toBe(false);
+    expect(spec).not.toContain('routeFromHAR');
+    expect(spec).not.toContain('REPRO_HAR');
   });
 
   it('is omitted when there is nothing to replay', async () => {

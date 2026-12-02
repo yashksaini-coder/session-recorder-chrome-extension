@@ -164,15 +164,20 @@ function withoutRedactedParams(url: string): { url: string; dropped: boolean } {
   if (!url.includes(REDACTED) && !url.includes(encodeURIComponent(REDACTED))) {
     return { url, dropped: false };
   }
+  let parsed: URL;
   try {
-    const parsed = new URL(url);
-    for (const [key, value] of [...parsed.searchParams]) {
-      if (value === REDACTED) parsed.searchParams.delete(key);
-    }
-    return { url: parsed.toString(), dropped: true };
+    parsed = new URL(url);
   } catch {
-    return { url, dropped: true };
+    return { url, dropped: false };
   }
+  let dropped = false;
+  for (const [key, value] of [...parsed.searchParams]) {
+    if (value === REDACTED) {
+      parsed.searchParams.delete(key);
+      dropped = true;
+    }
+  }
+  return dropped ? { url: parsed.toString(), dropped } : { url, dropped };
 }
 
 function secretName(d: ElementDescriptor, used: Map<string, string>, key: string): string {
@@ -249,8 +254,10 @@ function checkFor(e: SessionEvent): Check | undefined {
 // ---------------------------------------------------------------------------
 
 /**
- * Returns null when the primary tab has nothing to replay (no interaction or
- * navigation survived the export level).
+ * Returns null when the primary tab has nothing to replay and nothing to
+ * check: no interaction or navigation survived the export level, and the
+ * recording saw no exception, console error or failed request. A problem seen
+ * on load is enough for a repro that only opens the page.
  */
 export function buildPlaywrightRepro(
   session: Session,
@@ -371,11 +378,19 @@ export function buildPlaywrightRepro(
         const target = withoutRedactedParams(e.payload.url);
         const path = pathOf(target.url);
         const transition = e.payload.transitionType ?? '';
+        // Back and Forward keep the original transition type; the qualifier
+        // says the browser moved through history with no action on the page.
+        const backOrForward = e.payload.transitionQualifiers?.includes('forward_back') ?? false;
         if (target.url === start.url && e.t <= 1000) break; // the opening load
         if (transition === 'reload') {
           step(e.t, 'Reload the page', 'await page.reload();');
-        } else if (DIRECT_TRANSITIONS.has(transition)) {
-          step(e.t, `Go to ${target.url}`, `await page.goto(at(${lit(target.url)}));`);
+        } else if (DIRECT_TRANSITIONS.has(transition) || backOrForward) {
+          const omitted = target.dropped ? ' (redacted query parameters left out)' : '';
+          step(
+            e.t,
+            `${backOrForward ? 'Back or Forward to' : 'Go to'} ${target.url}${omitted}`,
+            `await page.goto(at(${lit(target.url)}));`,
+          );
         } else if (path) {
           step(e.t, `Wait for ${path}`, `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
         }
@@ -426,7 +441,11 @@ export function buildPlaywrightRepro(
 
   const checkLines = [...checks.values()];
   const kept = checkLines.slice(0, MAX_CHECKS);
-  const secretNames = [...new Set(secrets.values())];
+  // A plain fill can replace a redacted one, so list only the names still read.
+  const replay = body.join('\n');
+  const secretNames = [...new Set(secrets.values())].filter((name) =>
+    replay.includes(`secret(${lit(name)})`),
+  );
   const lines: string[] = [];
 
   lines.push(
@@ -437,15 +456,17 @@ export function buildPlaywrightRepro(
     '// passes; once it is fixed, the checks at the end fail. Turn them into',
     '// assertions of the behavior you expect.',
     '//',
-    '// Run it from a project with @playwright/test installed:',
+    '// Put it in a folder your Playwright config tests (its testDir), then run:',
     '//   npx playwright test repro.spec.ts',
     '//',
     '// REPRO_BASE_URL=http://localhost:3000 replays against another origin.',
   );
   if (options.hasHar) {
     lines.push(
-      '// REPRO_HAR=1 answers recorded requests from network.har. Export at Full for',
-      '// complete bodies; lower levels cut or summarize them.',
+      '// REPRO_HAR=1 answers recorded requests from network.har, kept next to this',
+      '// file. Export at Full for complete bodies; lower levels cut or summarize',
+      '// them. The HAR holds the recorded addresses, so with REPRO_BASE_URL',
+      '// requests to the new origin reach the live server instead.',
     );
   }
   if (secretNames.length) {
@@ -459,10 +480,13 @@ export function buildPlaywrightRepro(
     '',
     `const RECORDED_ORIGIN = ${lit(originOf(session.initialUrl))};`,
     '',
-    '/** The recorded address, moved to REPRO_BASE_URL when it is set. */',
+    '/** The recorded address, moved to REPRO_BASE_URL when it is on the recorded origin. */',
     'function at(url: string): string {',
     '  const base = process.env.REPRO_BASE_URL;',
-    '  return base && url.startsWith(RECORDED_ORIGIN) ? base.replace(/\\/$/, \'\') + url.slice(RECORDED_ORIGIN.length) : url;',
+    '  if (!base || !RECORDED_ORIGIN) return url;',
+    '  const target = new URL(url);',
+    '  if (target.origin !== RECORDED_ORIGIN) return url;',
+    "  return base.replace(/\\/$/, '') + target.pathname + target.search + target.hash;",
     '}',
   );
   if (secretNames.length) {
@@ -533,7 +557,8 @@ export function buildPlaywrightRepro(
 
 function originOf(url: string): string {
   try {
-    return new URL(url).origin;
+    const { origin } = new URL(url);
+    return origin === 'null' ? '' : origin;
   } catch {
     return '';
   }

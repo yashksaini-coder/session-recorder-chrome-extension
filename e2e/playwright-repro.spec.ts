@@ -109,8 +109,12 @@ test('exports a Playwright test that replays the recording', async ({
       { cwd: dir, env, encoding: 'utf8', timeout: 90_000, stdio: 'pipe' },
     );
   } catch (error) {
-    const e = error as { stdout?: string; stderr?: string };
-    throw new Error(`The exported repro failed:\n${e.stdout ?? ''}\n${e.stderr ?? ''}\n--- repro.spec.ts ---\n${spec}`);
+    // A timeout or a failed spawn leaves no output, so keep the error's own message too.
+    const e = error as Error & { stdout?: string; stderr?: string };
+    throw new Error(
+      `The exported repro failed: ${e.message}\n${e.stdout ?? ''}\n${e.stderr ?? ''}\n--- repro.spec.ts ---\n${spec}`,
+      { cause: error },
+    );
   }
   expect(output).toMatch(/1 passed/);
 });
