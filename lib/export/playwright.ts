@@ -135,7 +135,8 @@ export function locatorFor(d: ElementDescriptor, inputType?: string): string | u
     return `page.getByLabel(${lit(d.ariaLabel)}, { exact: true })`;
   }
   if (d.selector) return `page.locator(${lit(d.selector)})`;
-  if (d.text) {
+  // A form control's text is its value or options, which could match anything.
+  if (d.text && !FORM_CONTROLS.has(d.tag)) {
     return d.text.length < TEXT_CAP
       ? `page.getByText(${lit(d.text)}, { exact: true })`
       : `page.getByText(${lit(d.text)})`;
@@ -294,6 +295,7 @@ export function buildPlaywrightRepro(
   let otherTabs = false;
   let lastClick: { t: number; tag: string; emitted: boolean } | undefined;
   let lastAction: { t: number; steps: number } | undefined;
+  let openingPending = true;
   let expectedPath = pathOf(session.initialUrl);
 
   // A field reports input more than once while it is typed in (debounce,
@@ -309,8 +311,9 @@ export function buildPlaywrightRepro(
   const start = withoutRedactedParams(session.initialUrl);
 
   // The tab's history as recorded, so Back and Forward replay as history moves.
-  // Capture labels some replaceState calls as pushes; a wrong guess only makes
-  // a later Back miss its neighbour and fall back to opening the address.
+  // Capture labels some replaceState calls as pushes, so the model can hold an
+  // entry the browser does not; a move it cannot place for certain opens the
+  // address instead.
   const trail = [session.initialUrl];
   let pos = 0;
   const visit = (url: string) => {
@@ -323,24 +326,24 @@ export function buildPlaywrightRepro(
     const back = trail[pos - 1] === url;
     const forward = trail[pos + 1] === url;
     const byPage = lastAction !== undefined && lastAction.steps === steps && t - lastAction.t <= PAGE_HISTORY_MS;
-    if (back || forward) pos += back ? -1 : 1;
+    if (back !== forward) pos += back ? -1 : 1;
     else visit(url);
     if (byPage) {
       if (path) step(t, `Wait for ${path} (the page went Back or Forward itself)`, waitFor(path));
       return;
     }
-    if (back || forward) {
-      // History events do not say which way the browser went; with the same
-      // address on both sides, Back is the likelier guess.
-      const unsure = back && forward ? ' (the next entry has the same address, so this may have been Forward)' : '';
-      step(t, `Go ${back ? 'Back' : 'Forward'} to ${target.url}${unsure}`, back ? 'await page.goBack();' : 'await page.goForward();');
+    if (back !== forward) {
+      step(t, `Go ${back ? 'Back' : 'Forward'} to ${target.url}`, back ? 'await page.goBack();' : 'await page.goForward();');
       if (path) body.push(waitFor(path));
       return;
     }
+    // History events do not say which way the browser went, so with the same
+    // address on both sides the move is opened rather than guessed.
+    const why = back ? 'both neighbouring entries have this address' : 'an entry the recording does not hold';
     const omitted = target.dropped ? ' (redacted query parameters left out)' : '';
     step(
       t,
-      `Back or Forward to ${target.url}, an entry the recording does not hold, so open it${omitted}`,
+      `Back or Forward to ${target.url}, ${why}, so open it${omitted}`,
       `await page.goto(at(${lit(target.url)}));`,
     );
   };
@@ -426,7 +429,7 @@ export function buildPlaywrightRepro(
           body[body.length - 1] = code;
           break;
         }
-        step(e.t, `Fill ${label(d)}`, code);
+        step(e.t, `${action === 'selectOption' ? 'Select an option in' : 'Fill'} ${label(d)}`, code);
         lastFill = { loc, at: body.length - 1 };
         break;
       }
@@ -452,7 +455,9 @@ export function buildPlaywrightRepro(
         // says the browser moved through history with no action on the page.
         const backOrForward = qualifiers.includes('forward_back');
         const reload = !backOrForward && transition === 'reload';
-        if (!backOrForward && !reload && target.url === start.url && e.t <= 1000) break; // the opening load
+        const opening = openingPending && !backOrForward && !reload && target.url === start.url && e.t <= 1000;
+        openingPending = false;
+        if (opening) break; // the opening load
         if (backOrForward) {
           traverse(e.t, e.payload.url, target);
         } else if (reload) {

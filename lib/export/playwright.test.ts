@@ -256,6 +256,13 @@ describe('buildPlaywrightRepro', () => {
       }),
     ]);
     expect(text).toContain('await page.locator("select[name=\\"country\\"]").selectOption("DE");');
+    expect(text).toContain('Select an option in');
+    expect(text).not.toContain('] Fill ');
+  });
+
+  it('never looks a form control up by its text', () => {
+    expect(locatorFor({ tag: 'select', text: 'Small Medium Large' })).toBeUndefined();
+    expect(locatorFor({ tag: 'textarea', text: 'hello' })).toBeUndefined();
   });
 
   it('never names a select by its option text', () => {
@@ -351,7 +358,7 @@ describe('buildPlaywrightRepro', () => {
     expect(text).toContain('Go Back to https://app.example.com/dashboard');
   });
 
-  it('says when Back and Forward lead to the same address', () => {
+  it('opens the address when Back and Forward lead to the same one', () => {
     const { session } = new SessionBuilder().build();
     const back = { transitionType: 'link', transitionQualifiers: ['forward_back'] };
     const text = repro(session, [
@@ -361,8 +368,21 @@ describe('buildPlaywrightRepro', () => {
       ev('nav', 4_000, { url: 'https://app.example.com/dashboard', ...back }),
     ]);
     expect(text).toContain('Go Back to https://app.example.com/a\n');
-    // From /a, both neighbours are /dashboard.
-    expect(text).toContain('Go Back to https://app.example.com/dashboard (the next entry has the same address, so this may have been Forward)');
+    // From /a, both neighbours are /dashboard, and the recording can't say which.
+    expect(text).toContain('Back or Forward to https://app.example.com/dashboard, both neighbouring entries have this address, so open it');
+    expect(text.match(/page\.goBack\(\)/g)).toHaveLength(1);
+    expect(text).not.toContain('goForward');
+  });
+
+  it('replays a quick return to the opening address', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('nav', 200, { url: 'https://app.example.com/dashboard', transitionType: 'typed' }),
+      ev('nav', 400, { url: 'https://app.example.com/other', transitionType: 'typed' }),
+      ev('nav', 900, { url: 'https://app.example.com/dashboard', transitionType: 'typed' }),
+    ]);
+    // The opening load is skipped once; the return is replayed.
+    expect(text.match(/page\.goto\(at\("https:\/\/app\.example\.com\/dashboard"\)\)/g)).toHaveLength(2);
   });
 
   it('replays a reload of the opening address even in the first second', () => {
