@@ -73,6 +73,7 @@ import { transcribe } from '@/lib/transcription';
 import type { TranscriptionConfig } from '@/lib/transcription/provider';
 import { estimateForLevels } from '@/lib/export/bundle';
 import { nameRecordedSession } from '@/lib/sharing/session-title';
+import { sameDocumentMethod } from '@/lib/session/history';
 
 // ----------------------------------------------------------------------------
 // Constants
@@ -919,13 +920,10 @@ class Orchestrator {
   ): void => {
     if (details.frameId !== 0) return;
     if (!this.isSessionTab(details.tabId)) return;
-    // Chrome reports Back and Forward inside one document here too, marked by
-    // the forward_back qualifier.
-    const traversed = details.transitionQualifiers?.includes('forward_back');
     this.recordEvent({
       type: 'spa-route',
       tabId: details.tabId,
-      payload: { url: details.url, method: traversed ? 'popstate' : 'pushState' },
+      payload: { url: details.url, method: sameDocumentMethod('history', details.transitionQualifiers) },
     });
   };
 
@@ -937,7 +935,7 @@ class Orchestrator {
     this.recordEvent({
       type: 'spa-route',
       tabId: details.tabId,
-      payload: { url: details.url, method: 'replaceState' },
+      payload: { url: details.url, method: sameDocumentMethod('fragment', details.transitionQualifiers) },
     });
   };
 

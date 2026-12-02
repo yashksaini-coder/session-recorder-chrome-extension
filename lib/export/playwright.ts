@@ -39,6 +39,13 @@ const TEXT_CAP = 80;
 /** A browser-synthesized click on a label's control lands within this gap. */
 const LABEL_ECHO_MS = 50;
 
+/**
+ * A history move this soon after a click or key press, with no step between,
+ * came from the page's own Back or Forward control, which the replayed action
+ * repeats; a second move would go one entry too far.
+ */
+const PAGE_HISTORY_MS = 1000;
+
 /** Transitions that the user started directly rather than through the page. */
 const DIRECT_TRANSITIONS = new Set([
   'typed',
@@ -53,7 +60,6 @@ const IMPLICIT_ROLES: Record<string, string> = {
   button: 'button',
   a: 'link',
   summary: 'button',
-  select: 'combobox',
   textarea: 'textbox',
 };
 
@@ -122,6 +128,11 @@ export function locatorFor(d: ElementDescriptor, inputType?: string): string | u
   }
   if (d.name && ['input', 'textarea', 'select'].includes(d.tag)) {
     return `page.locator(${lit(`${d.tag}[name="${d.name.replace(/["\\]/g, '\\$&')}"]`)})`;
+  }
+  // A select is a combobox, or a listbox when it takes several choices or
+  // shows rows; its label finds it either way.
+  if (d.tag === 'select' && d.ariaLabel && d.ariaLabel.length < TEXT_CAP) {
+    return `page.getByLabel(${lit(d.ariaLabel)}, { exact: true })`;
   }
   if (d.selector) return `page.locator(${lit(d.selector)})`;
   if (d.text) {
@@ -209,7 +220,7 @@ interface Check {
 }
 
 function firstLine(text: string, cap = 120): string {
-  const line = text.split(/[\r\n\u2028\u2029]/)[0]?.trim() ?? '';
+  const line = text.split(/[\r\n\u2028\u2029]/).map((l) => l.trim()).find(Boolean) ?? '';
   return line.length > cap ? line.slice(0, cap) : line;
 }
 
@@ -282,6 +293,7 @@ export function buildPlaywrightRepro(
   let steps = 0;
   let otherTabs = false;
   let lastClick: { t: number; tag: string; emitted: boolean } | undefined;
+  let lastAction: { t: number; steps: number } | undefined;
   let expectedPath = pathOf(session.initialUrl);
 
   // A field reports input more than once while it is typed in (debounce,
@@ -305,16 +317,26 @@ export function buildPlaywrightRepro(
     trail.splice(pos + 1, trail.length, url);
     pos = trail.length - 1;
   };
+  const waitFor = (path: string) => `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`;
   const traverse = (t: number, url: string, target: { url: string; dropped: boolean }) => {
     const path = pathOf(target.url);
     const back = trail[pos - 1] === url;
-    if (back || trail[pos + 1] === url) {
-      pos += back ? -1 : 1;
-      step(t, `Go ${back ? 'Back' : 'Forward'} to ${target.url}`, back ? 'await page.goBack();' : 'await page.goForward();');
-      if (path) body.push(`await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
+    const forward = trail[pos + 1] === url;
+    const byPage = lastAction !== undefined && lastAction.steps === steps && t - lastAction.t <= PAGE_HISTORY_MS;
+    if (back || forward) pos += back ? -1 : 1;
+    else visit(url);
+    if (byPage) {
+      if (path) step(t, `Wait for ${path} (the page went Back or Forward itself)`, waitFor(path));
       return;
     }
-    visit(url);
+    if (back || forward) {
+      // History events do not say which way the browser went; with the same
+      // address on both sides, Back is the likelier guess.
+      const unsure = back && forward ? ' (the next entry has the same address, so this may have been Forward)' : '';
+      step(t, `Go ${back ? 'Back' : 'Forward'} to ${target.url}${unsure}`, back ? 'await page.goBack();' : 'await page.goForward();');
+      if (path) body.push(waitFor(path));
+      return;
+    }
     const omitted = target.dropped ? ' (redacted query parameters left out)' : '';
     step(
       t,
@@ -327,6 +349,7 @@ export function buildPlaywrightRepro(
     ...(start.dropped ? [comment('Redacted query parameters were left out of this address.')] : []),
     `await page.goto(at(${lit(start.url)}));`,
   );
+  const openAt = body.length - 1;
   steps += 1;
 
   for (const e of events) {
@@ -370,6 +393,7 @@ export function buildPlaywrightRepro(
           `Click ${label(d)}`,
           `await ${loc}.click(${opts.length ? `{ ${opts.join(', ')} }` : ''});`,
         );
+        lastAction = { t: e.t, steps };
         break;
       }
       case 'input': {
@@ -416,6 +440,7 @@ export function buildPlaywrightRepro(
           `Press ${e.payload.key}${e.payload.descriptor ? ` in ${label(e.payload.descriptor)}` : ''}`,
           loc ? `await ${loc}.press(${lit(key)});` : `await page.keyboard.press(${lit(key)});`,
         );
+        lastAction = { t: e.t, steps };
         break;
       }
       case 'nav': {
@@ -426,10 +451,11 @@ export function buildPlaywrightRepro(
         // Back and Forward keep the original transition type; the qualifier
         // says the browser moved through history with no action on the page.
         const backOrForward = qualifiers.includes('forward_back');
-        if (!backOrForward && target.url === start.url && e.t <= 1000) break; // the opening load
+        const reload = !backOrForward && transition === 'reload';
+        if (!backOrForward && !reload && target.url === start.url && e.t <= 1000) break; // the opening load
         if (backOrForward) {
           traverse(e.t, e.payload.url, target);
-        } else if (transition === 'reload') {
+        } else if (reload) {
           step(e.t, 'Reload the page', 'await page.reload();');
         } else {
           if (qualifiers.includes('client_redirect')) trail[pos] = e.payload.url;
@@ -438,7 +464,7 @@ export function buildPlaywrightRepro(
             const omitted = target.dropped ? ' (redacted query parameters left out)' : '';
             step(e.t, `Go to ${target.url}${omitted}`, `await page.goto(at(${lit(target.url)}));`);
           } else if (path) {
-            step(e.t, `Wait for ${path}`, `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
+            step(e.t, `Wait for ${path}`, waitFor(path));
           }
         }
         if (path) expectedPath = path;
@@ -452,9 +478,10 @@ export function buildPlaywrightRepro(
           break;
         }
         if (e.payload.url !== trail[pos]) visit(e.payload.url);
-        // Only the path is compared: query strings often carry volatile values.
+        // Only the path is compared: query strings often carry volatile values,
+        // so a change of query or fragment alone is not waited for.
         if (path && path !== expectedPath) {
-          step(e.t, `Wait for ${path}`, `await expect(page).toHaveURL((url) => url.pathname === ${lit(path)});`);
+          step(e.t, `Wait for ${path}`, waitFor(path));
           expectedPath = path;
         }
         break;
@@ -493,6 +520,14 @@ export function buildPlaywrightRepro(
   // Opening the page alone, with nothing to check, reproduces nothing.
   if (steps === 1 && checks.size === 0) return null;
 
+  // When the recording saw the page itself fail to load, goto rejects before
+  // the check for that failure can run, so only a network failure is let through.
+  const openPath = pathOf(session.initialUrl);
+  if (openPath && checks.has(`failed:GET ${originOf(session.initialUrl)}${openPath}`)) {
+    body[openAt] =
+      `await page.goto(at(${lit(start.url)})).catch((error: Error) => { if (!error.message.includes('net::ERR_')) throw error; }); // the recording saw this load fail`;
+  }
+
   const checkLines = [...checks.values()];
   const kept = checkLines.slice(0, MAX_CHECKS);
   // A plain fill can replace a redacted one, so list only the names still read.
@@ -513,9 +548,9 @@ export function buildPlaywrightRepro(
           '// assertions of the behavior you expect.',
         ]
       : [
-          '// It replays the recording\'s steps in the first tab. The recording saw no',
-          '// exception, console error or failed request, so add an assertion of the',
-          '// behavior you expect at the end.',
+          '// It replays the recording\'s steps in the first tab. The export found no',
+          '// problem to check, so add an assertion of the behavior you expect at the',
+          '// end; without one the test passes whether or not the bug is fixed.',
         ]),
     '//',
     '// Put it in a folder your Playwright config tests (its testDir), then run:',
@@ -551,6 +586,13 @@ export function buildPlaywrightRepro(
     "  return base.replace(/\\/$/, '') + target.pathname + target.search + target.hash;",
     '}',
   );
+  if (options.hasHar) {
+    lines.push(
+      '',
+      '// Playwright answers from the HAR only requests that no service worker caught first.',
+      "test.use({ serviceWorkers: process.env.REPRO_HAR === '1' ? 'block' : 'allow' });",
+    );
+  }
   if (secretNames.length) {
     lines.push(
       '',
@@ -604,8 +646,8 @@ export function buildPlaywrightRepro(
     }
   } else {
     lines.push(
-      '  // The recording captured no exception, console error or failed request.',
-      '  // Add an assertion for what should have happened, for example:',
+      '  // The export found no problem to check. Add an assertion for what should',
+      '  // have happened, for example:',
       "  // await expect(page.getByRole('alert')).toBeHidden();",
     );
   }

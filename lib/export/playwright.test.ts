@@ -262,8 +262,12 @@ describe('buildPlaywrightRepro', () => {
     expect(locatorFor({ tag: 'select', name: 'size', text: 'Small Medium Large', selector: 'form > select' })).toBe(
       'page.locator("select[name=\\"size\\"]")',
     );
+    // A multiple select is a listbox, not a combobox, so the label finds it.
     expect(locatorFor({ tag: 'select', ariaLabel: 'Size', text: 'Small Medium Large' })).toBe(
-      'page.getByRole("combobox", { name: "Size", exact: true })',
+      'page.getByLabel("Size", { exact: true })',
+    );
+    expect(locatorFor({ tag: 'select', role: 'listbox', ariaLabel: 'Size' })).toBe(
+      'page.getByRole("listbox", { name: "Size", exact: true })',
     );
   });
 
@@ -309,6 +313,7 @@ describe('buildPlaywrightRepro', () => {
       'Go Forward to https://app.example.com/help',
       'Back or Forward to https://app.example.com/start, an entry the recording does not hold, so open it',
     ]);
+    expect(text).toContain('Go Back to https://app.example.com/help\n  await page.goBack();\n  await expect(page).toHaveURL((url) => url.pathname === "/help");');
     expect(text).toContain('await page.goBack();\n  await expect(page).toHaveURL((url) => url.pathname === "/dashboard");');
     expect(text).toContain('await page.goForward();');
     expect(text).toContain('await page.goto(at("https://app.example.com/start"));');
@@ -327,7 +332,70 @@ describe('buildPlaywrightRepro', () => {
     const { session, events } = new SessionBuilder().click('Save').build();
     const text = repro(session, events);
     expect(text).not.toContain('While the bug exists the test');
-    expect(text).toContain('The recording saw no');
+    expect(text).toContain('The export found no');
+  });
+
+  it('does not go Back again after the page\'s own Back button', () => {
+    const { session } = new SessionBuilder().build();
+    const back = { transitionType: 'link', transitionQualifiers: ['forward_back'] };
+    const text = repro(session, [
+      ev('nav', 1_000, { url: 'https://app.example.com/a', transitionType: 'typed' }),
+      ev('nav', 2_000, { url: 'https://app.example.com/b', transitionType: 'typed' }),
+      ev('click', 3_000, { descriptor: { tag: 'button', text: 'Back', selector: '#back' }, modifiers: [] }),
+      ev('nav', 3_300, { url: 'https://app.example.com/a', ...back }),
+      // The browser's own Back, later, is still a history move.
+      ev('nav', 6_000, { url: 'https://app.example.com/dashboard', ...back }),
+    ]);
+    expect(text.match(/page\.goBack\(\)/g)).toHaveLength(1);
+    expect(text).toContain('Wait for /a (the page went Back or Forward itself)');
+    expect(text).toContain('Go Back to https://app.example.com/dashboard');
+  });
+
+  it('says when Back and Forward lead to the same address', () => {
+    const { session } = new SessionBuilder().build();
+    const back = { transitionType: 'link', transitionQualifiers: ['forward_back'] };
+    const text = repro(session, [
+      ev('nav', 1_000, { url: 'https://app.example.com/a', transitionType: 'typed' }),
+      ev('nav', 2_000, { url: 'https://app.example.com/dashboard', transitionType: 'typed' }),
+      ev('nav', 3_000, { url: 'https://app.example.com/a', ...back }),
+      ev('nav', 4_000, { url: 'https://app.example.com/dashboard', ...back }),
+    ]);
+    expect(text).toContain('Go Back to https://app.example.com/a\n');
+    // From /a, both neighbours are /dashboard.
+    expect(text).toContain('Go Back to https://app.example.com/dashboard (the next entry has the same address, so this may have been Forward)');
+  });
+
+  it('replays a reload of the opening address even in the first second', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('nav', 700, { url: 'https://app.example.com/dashboard', transitionType: 'reload' }),
+    ]);
+    expect(text).toContain('await page.reload();');
+  });
+
+  it('checks a console error whose first line is blank', () => {
+    const { session } = new SessionBuilder().build();
+    const out = buildPlaywrightRepro(session, [
+      ev('console', 2_000, { level: 'error', text: '\n  Payment failed\nat pay.js:1' } as EventPayloadMap['console']),
+    ], { hasHar: false });
+    expect(out?.text).toContain('console error: Payment failed');
+  });
+
+  it('lets the opening load fail when the recording saw it fail', () => {
+    const { session } = new SessionBuilder().build();
+    const text = repro(session, [
+      ev('net-request', 300, {
+        requestId: 'r_doc',
+        method: 'GET',
+        url: 'https://app.example.com/dashboard',
+        requestHeaders: [],
+        responseHeaders: [],
+        failed: true,
+        failureReason: 'net::ERR_NAME_NOT_RESOLVED',
+      }),
+    ]);
+    expect(text).toContain(".catch((error: Error) => { if (!error.message.includes('net::ERR_')) throw error; });");
+    expect(syntaxErrors(text)).toEqual([]);
   });
 
   it('moves only addresses on the recorded origin to REPRO_BASE_URL', () => {
@@ -385,8 +453,12 @@ describe('buildPlaywrightRepro', () => {
 
   it('routes from network.har only when the bundle has one', () => {
     const { session, events } = new SessionBuilder().click('Save').build();
-    expect(repro(session, events, true)).toContain("page.routeFromHAR(path.join(path.dirname(test.info().file), 'network.har')");
+    const withHar = repro(session, events, true);
+    expect(withHar).toContain("page.routeFromHAR(path.join(path.dirname(test.info().file), 'network.har')");
+    // Service workers would answer requests before the HAR could.
+    expect(withHar).toContain("test.use({ serviceWorkers: process.env.REPRO_HAR === '1' ? 'block' : 'allow' });");
     const without = repro(session, events, false);
+    expect(without).not.toContain('serviceWorkers');
     expect(without).not.toContain('routeFromHAR');
     expect(without).not.toContain("import path from 'node:path';");
   });
